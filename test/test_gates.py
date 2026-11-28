@@ -107,6 +107,28 @@ def test_scanners_run_as_push_gates_and_ci_installs_them_beforehand() -> None:
     assert load_workflow("ci.yml")["jobs"]["gates"]["with"]["scanners"] == "true"
 
 
+def test_bun_workflow_inputs_are_optional_and_use_the_repo_root_by_default() -> None:
+    inputs = load_workflow("gates.yml")["on"]["workflow_call"]["inputs"]
+    for name, kind, default in [("bun", "boolean", "false"), ("bun-dir", "string", "")]:
+        assert (inputs[name]["type"], inputs[name]["default"]) == (kind, default)
+        assert inputs[name].get("required", "false") == "false"
+
+
+def test_bun_is_installed_at_its_pin_before_commit_and_push_gates() -> None:
+    jobs = load_workflow("gates.yml")["jobs"]
+    steps = jobs["lane"]["steps"]
+    (setup,) = (step for step in steps if step.get("uses", "").startswith("oven-sh/setup-bun@"))
+    assert setup["uses"] == "oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6"
+    install = steps_by_run(jobs["lane"])["bun install --frozen-lockfile"]
+    assert setup["if"] == install["if"] == "inputs.bun"
+    assert install["working-directory"] == "${{ inputs.bun-dir || '.' }}"
+    order = [step.get("name") for step in steps]
+    assert steps.index(setup) < steps.index(install) < order.index("Commit stage")
+    assert steps.index(install) < order.index("Push stage, before coverage")
+    assert not any(step.get("uses", "").startswith("oven-sh/setup-bun@") for step in jobs["coverage"]["steps"])
+    assert "bun install --frozen-lockfile" not in steps_by_run(jobs["coverage"])
+
+
 def test_published_workflow_runs_both_stages_on_every_lane_as_blocking_steps() -> None:
     gates = load_workflow("gates.yml")
     assert set(gates["on"]) == {"workflow_call"}

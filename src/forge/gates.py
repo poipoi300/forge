@@ -24,8 +24,8 @@ class Gate:
 
     Attributes:
         name: Hook id as it appears in .pre-commit-config.yaml.
-        stage: Whether it blocks commits or pushes. CI re-runs every gate,
-            since hooks are bypassable.
+        stage: Whether it blocks commits or pushes. CI runs both stages on each
+            lane and gates coverage after merging the lane reports.
     """
 
     name: str

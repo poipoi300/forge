@@ -69,7 +69,7 @@ repos:
       - id: osv-scanner
       - id: semgrep
       - id: tests-and-diff-coverage
-        args: [--python]  # or [--rust], or both
+        args: [--python]  # --python, --rust, and/or --bun (with --bun-dir <dir> if nested)
 ```
 
 `.github/workflows/ci.yml`:

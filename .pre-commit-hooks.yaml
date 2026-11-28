@@ -115,7 +115,8 @@
   stages: [pre-push]
   minimum_pre_commit_version: "4.0.0"
 
-# Pass the project's languages as args: [--python], [--rust] or both.
+# Pass the project's languages as args: --python, --rust, and/or --bun.
+# For Bun projects in a subdirectory, also pass --bun-dir <relative directory>.
 - id: tests-and-diff-coverage
   name: tests under coverage + diff-cover (>=90% on changed lines)
   entry: forge-coverage-gate

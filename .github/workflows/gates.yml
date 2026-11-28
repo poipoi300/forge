@@ -38,6 +38,14 @@ on:
         description: Comma-separated cargo tools for taiki-e/install-action, each pinned (cargo-nextest@0.9.151).
         type: string
         default: ""
+      bun:
+        description: Install Bun and the project's locked Bun dependencies on each test lane.
+        type: boolean
+        default: false
+      bun-dir:
+        description: Repository-relative directory for bun install, empty uses the repository root.
+        type: string
+        default: ""
       scanners:
         description: Install Gitleaks, OSV-Scanner, and Semgrep on each test lane.
         type: boolean
@@ -144,6 +152,12 @@ jobs:
         if: inputs.cargo-tools != ''
         with:
           tool: ${{ inputs.cargo-tools }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: inputs.bun
+      - name: Install the project's Bun dependencies
+        if: inputs.bun
+        working-directory: ${{ inputs.bun-dir || '.' }}
+        run: bun install --frozen-lockfile
       - name: Install security scanners
         if: inputs.scanners
         working-directory: ${{ runner.temp }}

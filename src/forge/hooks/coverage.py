@@ -20,7 +20,9 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import ntpath
 import os
+import posixpath
 import subprocess
 import sys
 import tempfile
@@ -33,6 +35,7 @@ from forge.hooks.pushed_tree import require_pushing_head
 FAIL_UNDER = 90
 PYTHON_DATA = "python.coverage"
 RUST_DIR = "rust"
+BUN_TRACE = "bun.info"
 
 
 def project_tool(*argv: str) -> list[str]:
@@ -45,8 +48,8 @@ def _env() -> dict[str, str]:
     return {name: value for name, value in os.environ.items() if name != "VIRTUAL_ENV"}
 
 
-def _run(argv: Sequence[str], **env: str) -> int:
-    return subprocess.run(argv, env={**_env(), **env}, check=False).returncode
+def _run(argv: Sequence[str], *, cwd: Path | None = None, **env: str) -> int:
+    return subprocess.run(argv, cwd=cwd, env={**_env(), **env}, check=False).returncode
 
 
 _READ_COVERAGE_CONFIG = """
@@ -89,15 +92,26 @@ def _require_portable_python_config() -> None:
         raise SystemExit(f"forge-coverage-gate: set coverage.py's {'; '.join(missing)}")
 
 
-def _check(argv: Sequence[str], **env: str) -> None:
-    if status := _run(argv, **env):
+def _check(argv: Sequence[str], *, cwd: Path | None = None, **env: str) -> None:
+    if status := _run(argv, cwd=cwd, **env):
         raise SystemExit(status)
 
 
-def collect(languages: Iterable[str], out: Path) -> None:
+def _resolve_bun_dir(requested: Path, *, root: Path) -> Path:
+    resolved = (root / requested).resolve()
+    if requested.anchor or not resolved.is_relative_to(root):
+        raise ValueError("--bun-dir must be a relative path inside the repository")
+    if not resolved.is_dir():
+        raise ValueError("--bun-dir must be an existing directory")
+    return resolved
+
+
+def collect(languages: Iterable[str], out: Path, *, bun_dir: Path = Path()) -> None:
     """Run each language's tests under coverage, writing this platform's reports into `out`."""
+    enabled = set(languages)
+    resolved_bun_dir = _resolve_bun_dir(bun_dir, root=Path.cwd().resolve()) if "bun" in enabled else None
     out.mkdir(parents=True, exist_ok=True)
-    if "python" in languages:
+    if "python" in enabled:
         _require_portable_python_config()
         data = (out / PYTHON_DATA).resolve()
         # COVERAGE_FILE, unlike --data-file, also reaches the subprocesses coverage.py measures.
@@ -105,7 +119,7 @@ def collect(languages: Iterable[str], out: Path) -> None:
         # `parallel = true` writes suffixed shards; each lane publishes one data file.
         if shards := sorted(out.glob(f"{PYTHON_DATA}.*")):
             _check(project_tool("coverage", "combine", f"--data-file={data}", *(str(shard) for shard in shards)))
-    if "rust" in languages:
+    if "rust" in enabled:
         rust = out / RUST_DIR
         rust.mkdir(exist_ok=True)
         manifest = subprocess.check_output(
@@ -124,6 +138,53 @@ def collect(languages: Iterable[str], out: Path) -> None:
                 str(rust / "lcov.info"),
             ]
         )
+    if resolved_bun_dir is not None:
+        _collect_bun(out, resolved_bun_dir)
+
+
+def _normalize_bun_lcov(trace: Iterable[str], output: TextIO, *, root: PurePath, bun_dir: PurePath) -> None:
+    """Rebase Bun's source records onto repository-relative POSIX paths."""
+    windows = isinstance(root, PureWindowsPath)
+    flavour: type[PurePath] = PureWindowsPath if windows else PurePosixPath
+    normalize = ntpath.normpath if windows else posixpath.normpath
+    header: list[str] = []
+    in_repo = False
+    skipping = False
+    for raw in trace:
+        line = raw.rstrip("\r\n")
+        if line.startswith("SF:"):
+            source = flavour(line[3:].replace("\\", "/"))
+            path = flavour(normalize(bun_dir / source))
+            # Imports can reach outside the checkout, where there are no git diff lines to gate.
+            in_repo = path.is_relative_to(root)
+            skipping = not in_repo
+            if in_repo:
+                for prefix in header:
+                    print(prefix, file=output)
+                print(f"SF:{path.relative_to(root).as_posix()}", file=output)
+            header.clear()
+        elif skipping:
+            if line == "end_of_record":
+                skipping = False
+        elif in_repo:
+            print(line, file=output)
+            if line == "end_of_record":
+                in_repo = False
+        else:
+            header.append(line)
+
+
+def _collect_bun(out: Path, bun_dir: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="forge-bun-coverage-") as scratch:
+        _check(["bun", "test", "--coverage", "--coverage-reporter=lcov", f"--coverage-dir={scratch}"], cwd=bun_dir)
+        report = Path(scratch) / "lcov.info"
+        if not report.is_file():
+            raise SystemExit("forge-coverage-gate: bun test did not produce an LCOV report")
+        with (
+            report.open(encoding="utf-8") as trace,
+            (out / BUN_TRACE).open("w", encoding="utf-8") as output,
+        ):
+            _normalize_bun_lcov(trace, output, root=Path.cwd().resolve(), bun_dir=bun_dir)
 
 
 def merge_lcov(reports: Iterable[Path], output: TextIO) -> None:
@@ -167,6 +228,17 @@ def _rust_report(lanes: Sequence[Path], work: Path) -> Path:
     return merged
 
 
+def _bun_report(lanes: Sequence[Path], work: Path) -> Path:
+    merged = work / BUN_TRACE
+    # Sum hits within one LCOV report so platform-only lines still count when uncovered.
+    with merged.open("w", encoding="utf-8") as output:
+        for lane in lanes:
+            with (lane / BUN_TRACE).open(encoding="utf-8") as trace:
+                for line in trace:
+                    print(line.rstrip("\r\n"), file=output)
+    return merged
+
+
 def _ensure_base(ref: str) -> None:
     # A commit, or the empty tree that an initial push compares against.
     if subprocess.run(["git", "cat-file", "-e", ref], capture_output=True).returncode:
@@ -192,8 +264,9 @@ def gate(
     compare = os.environ.get("DIFF_COVER_COMPARE_BRANCH", "origin/main")
     notation = os.environ.get("FORGE_DIFF_RANGE_NOTATION", "...")
     _ensure_base(compare)
-    builders = {"python": _python_report, "rust": _rust_report}
+    builders = {"python": _python_report, "rust": _rust_report, "bun": _bun_report}
     failed = 0
+    # diff-cover requires separate XML and LCOV invocations and passes an empty measured diff.
     for language in languages:
         report = builders[language](lanes, work)
         argv = [
@@ -214,6 +287,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--python", action="store_true", help="run pytest under coverage.py")
     parser.add_argument("--rust", action="store_true", help="run cargo nextest under cargo-llvm-cov")
+    parser.add_argument("--bun", action="store_true", help="run bun test under Bun's coverage reporter")
+    parser.add_argument("--bun-dir", help="directory to run bun test in, relative to the repository (default: .)")
     parser.add_argument("--fail-under", type=int, default=FAIL_UNDER, help="changed-line coverage percent (>= 90)")
     parser.add_argument(
         "--exclude-glob",
@@ -222,9 +297,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="exempt the paths a glob matches (`*` stays in one directory)",
     )
     args = parser.parse_args(argv)
-    languages = [language for language in ("python", "rust") if getattr(args, language)]
+    if args.bun_dir is not None and not args.bun:
+        parser.error("--bun-dir requires --bun")
+    languages = [language for language in ("python", "rust", "bun") if getattr(args, language)]
     if not languages:
-        parser.error("choose at least one language: --python, --rust")
+        parser.error("choose at least one language: --python, --rust, --bun")
+    bun_dir = Path(args.bun_dir or ".")
+    if args.bun:
+        try:
+            _resolve_bun_dir(bun_dir, root=Path.cwd().resolve())
+        except ValueError as error:
+            parser.error(str(error))
     if args.fail_under < FAIL_UNDER:
         parser.error(f"--fail-under {args.fail_under} is below forge's floor of {FAIL_UNDER}")
     if os.environ.get("FORGE_DIFF_RANGE_NOTATION", "...") not in {"..", "..."}:
@@ -235,7 +318,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     excludes = _excluded(args.exclude_glob)
 
     if collect_dir:
-        collect(languages, Path(collect_dir))
+        collect(languages, Path(collect_dir), bun_dir=bun_dir)
         return 0
     with tempfile.TemporaryDirectory(prefix="forge-coverage-") as scratch:
         work = Path(scratch)
@@ -246,7 +329,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             require_pushing_head(parser)
             lanes = [work / "local"]
-            collect(languages, lanes[0])
+            collect(languages, lanes[0], bun_dir=bun_dir)
         return gate(languages, lanes, work, fail_under=args.fail_under, excludes=excludes)
 
 

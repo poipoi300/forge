@@ -6,11 +6,14 @@ import shutil
 import subprocess
 import sys
 import textwrap
-from pathlib import Path
+from io import StringIO
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 import pytest
 
 from forge.hooks import coverage
+
+requires_bun = pytest.mark.skipif(shutil.which("bun") is None, reason="Bun is not installed")
 
 
 def git(repo: Path, *args: str) -> None:
@@ -74,6 +77,216 @@ def write_lane(lanes: Path, name: str, root: str, sep: str, hits: str) -> None:
     lane.mkdir(parents=True)
     (lane / "manifest.txt").write_text(f"{root}{sep}Cargo.toml\n")
     (lane / "lcov.info").write_text(f"SF:{root}{sep}app.rs\n{hits}\nend_of_record\n")
+
+
+def write_bun_project(project: Path, *, tested: tuple[str, ...]) -> None:
+    project.mkdir(parents=True, exist_ok=True)
+    (project / "app.ts").write_text(
+        'export function linux() {\n  return "linux";\n}\n\nexport function windows() {\n  return "windows";\n}\n',
+        encoding="utf-8",
+    )
+    calls = "".join(f'test("{name}", () => expect(app.{name}()).toBe("{name}"));\n' for name in tested)
+    (project / "app.test.ts").write_text(
+        'import { expect, test } from "bun:test";\nimport * as app from "./app";\n' + calls, encoding="utf-8"
+    )
+
+
+@requires_bun
+@pytest.mark.parametrize("directory", [".", "web"])
+def test_bun_changes_pass_only_when_their_lines_are_covered(
+    repo: Path, directory: str, capfd: pytest.CaptureFixture[str]
+) -> None:
+    project = repo / directory
+    args = ["--bun"] if directory == "." else ["--bun", "--bun-dir", directory]
+    write_bun_project(project, tested=("linux",))
+    commit_all(repo, "half covered")
+    assert coverage.main(args) == 1
+    source = (Path(directory) / "app.ts").as_posix()
+    assert any(
+        line.startswith(f"{source} (") and "Missing lines" in line for line in capfd.readouterr().out.splitlines()
+    )
+    assert not (project / "coverage").exists()
+    write_bun_project(project, tested=("linux", "windows"))
+    commit_all(repo, "fully covered")
+    assert coverage.main(args) == 0
+    assert not (project / "coverage").exists()
+
+
+@requires_bun
+def test_bun_lanes_from_different_checkouts_cover_complementary_lines(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_bun_project(repo / "web", tested=("linux",))
+    commit_all(repo, "add web")
+    other = tmp_path / "other-checkout"
+    git(tmp_path, "clone", "-q", str(repo), str(other))
+    write_bun_project(other / "web", tested=("windows",))
+    reports = tmp_path / "reports"
+    args = ["--bun", "--bun-dir", "web"]
+    for checkout, lane in [(repo, reports / "linux"), (other, reports / "windows")]:
+        monkeypatch.chdir(checkout)
+        monkeypatch.setenv("FORGE_COVERAGE_COLLECT", str(lane))
+        assert coverage.main(args) == 0
+        (trace,) = lane.iterdir()
+        sources = [line for line in trace.read_text(encoding="utf-8").splitlines() if line.startswith("SF:")]
+        assert sources == ["SF:web/app.ts"]
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("FORGE_COVERAGE_COLLECT")
+    monkeypatch.setenv("FORGE_COVERAGE_REPORTS", str(reports))
+    assert coverage.main(args) == 0
+    shutil.rmtree(reports / "windows")
+    assert coverage.main(args) == 1
+
+
+@requires_bun
+@pytest.mark.parametrize(
+    ("source", "original", "changed"),
+    [("app.py", 'return "windows"', 'return "changed"'), ("web/app.ts", 'return "windows";', 'return "changed";')],
+)
+def test_mixed_gate_enforces_the_changed_language_when_the_other_has_no_changed_lines(
+    repo: Path, source: str, original: str, changed: str, capfd: pytest.CaptureFixture[str]
+) -> None:
+    write_python_project(repo, tested=("linux",))
+    write_bun_project(repo / "web", tested=("linux",))
+    commit_all(repo, "add both projects")
+    git(repo, "branch", "-f", "main", "HEAD")
+    path = repo / source
+    path.write_text(path.read_text().replace(original, changed))
+    commit_all(repo, "change one uncovered line")
+    args = ["--python", "--bun", "--bun-dir", "web"]
+    assert coverage.main(args) == 1
+    output = capfd.readouterr().out
+    assert f"{source} (0.0%): Missing lines 6" in output
+    assert output.count("No lines with coverage information in this diff.") == 1
+
+    if path.suffix == ".py":
+        test_file = repo / "test_app.py"
+        test_file.write_text(test_file.read_text() + "    app.windows()\n")
+    else:
+        test_file = repo / "web" / "app.test.ts"
+        test_file.write_text(test_file.read_text() + 'test("windows", () => expect(app.windows()).toBe("changed"));\n')
+    commit_all(repo, "cover the changed line")
+    assert coverage.main(args) == 0
+
+
+@pytest.mark.parametrize(
+    ("root", "absolute"),
+    [
+        (PurePosixPath("/checkout/repo"), "/checkout/repo/web/src/absolute.ts"),
+        (PureWindowsPath("D:/work/repo"), r"d:\work\repo\web\src\absolute.ts"),
+    ],
+)
+def test_bun_lcov_sources_are_relative_to_the_repo(root: PurePath, absolute: str) -> None:
+    output = StringIO()
+    coverage._normalize_bun_lcov(
+        StringIO(
+            "TN:\r\n"
+            "SF:../shared.ts\r\nDA:1,0\r\nend_of_record\r\n"
+            "TN:\n"
+            "SF:../../external.ts\nDA:1,0\nend_of_record\n"
+            "SF:src\\local.ts\nDA:2,1\nend_of_record\n"
+            f"SF:{absolute}\nDA:3,1\nend_of_record"
+        ),
+        output,
+        root=root,
+        bun_dir=root / "web",
+    )
+    assert output.getvalue() == (
+        "TN:\nSF:shared.ts\nDA:1,0\nend_of_record\n"
+        "SF:web/src/local.ts\nDA:2,1\nend_of_record\n"
+        "SF:web/src/absolute.ts\nDA:3,1\nend_of_record\n"
+    )
+
+
+def test_bun_merges_platform_only_lines_and_honors_exclusions(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    web = repo / "web"
+    web.mkdir()
+    (web / "app.ts").write_text("export const common = true;\nexport const windows = true;\n")
+    (web / "ignored.ts").write_text("export const ignored = false;\n")
+    commit_all(repo, "add web")
+    reports = tmp_path / "reports"
+    # Omit the trailing newline on the first lane to verify lane merging never joins records.
+    for lane, hits, ending in [("linux", "DA:1,1", ""), ("windows", "DA:1,0\nDA:2,0", "\n")]:
+        directory = reports / lane
+        directory.mkdir(parents=True)
+        (directory / "bun.info").write_text(
+            f"SF:web/app.ts\n{hits}\nend_of_record\nSF:web/ignored.ts\nDA:1,0\nend_of_record{ending}"
+        )
+    monkeypatch.setenv("FORGE_COVERAGE_REPORTS", str(reports))
+    monkeypatch.setenv("FORGE_DIFF_RANGE_NOTATION", "..")
+    args = ["--bun", "--bun-dir", "web", "--exclude-glob", "web/ignored.ts"]
+    assert coverage.main(args) == 1
+    output = capfd.readouterr().out
+    assert "web/app.ts (50.0%): Missing lines 2" in output
+    assert "web/ignored.ts" not in output
+    trace = reports / "windows" / "bun.info"
+    trace.write_text(trace.read_text().replace("DA:2,0", "DA:2,1"))
+    assert coverage.main(args) == 0
+
+
+def test_bun_collection_fails_if_the_test_runner_produces_no_trace(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lane = tmp_path / "lane"
+    monkeypatch.setenv("FORGE_COVERAGE_COLLECT", str(lane))
+    monkeypatch.setattr(coverage, "_check", lambda *args, **kwargs: None)
+    with pytest.raises(SystemExit, match="bun test did not produce an LCOV report"):
+        coverage.main(["--bun"])
+    assert list(lane.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("languages", "directory", "message"),
+    [
+        (["--python"], ".", "--bun-dir requires --bun"),
+        (["--bun"], "..", "relative path inside the repository"),
+        (["--bun"], "../absent", "relative path inside the repository"),
+        (["--bun"], "absolute", "relative path inside the repository"),
+        (["--bun"], "outside", "relative path inside the repository"),
+        (["--python", "--bun"], "missing", "must be an existing directory"),
+        (["--bun"], "file", "must be an existing directory"),
+    ],
+)
+def test_invalid_bun_directories_are_rejected_before_any_collection(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    languages: list[str],
+    directory: str,
+    message: str,
+) -> None:
+    (repo / "outside").symlink_to(tmp_path, target_is_directory=True)
+    (repo / "file").touch()
+    out = tmp_path / "reports"
+    monkeypatch.setenv("FORGE_COVERAGE_COLLECT", str(out))
+    if directory == "absolute":
+        directory = str(tmp_path)
+    with pytest.raises(SystemExit) as exit_info:
+        coverage.main([*languages, "--bun-dir", directory])
+    assert exit_info.value.code == 2
+    assert message in capsys.readouterr().err
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("directory", "message"),
+    [
+        ("../outside", "relative path inside the repository"),
+        ("absolute", "relative path inside the repository"),
+        ("missing", "must be an existing directory"),
+    ],
+)
+def test_collect_rejects_invalid_bun_dir_before_creating_output(
+    repo: Path, tmp_path: Path, directory: str, message: str
+) -> None:
+    out = tmp_path / "reports"
+    target = tmp_path if directory == "absolute" else Path(directory)
+    with pytest.raises(ValueError, match=message):
+        coverage.collect(["python", "bun"], out, bun_dir=target)
+    assert not out.exists()
 
 
 def test_python_changes_pass_only_when_their_lines_are_covered(repo: Path) -> None:
