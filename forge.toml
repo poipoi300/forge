@@ -25,9 +25,12 @@ command = ["pi", "--print", "{prompt}"]
 [harness.opencode]
 command = ["opencode", "run", "{prompt}"]
 
+[harness.fixture]
+command = ["./evaluation/habit-fixture.py"]
+
 [requirements]
 required = ["uv", "git", "gh"]
-optional = ["bun", "cargo", "bwrap"]
+optional = ["bun", "cargo", "bwrap", "prlimit"]
 
 [requirements.harness]
 claude = { cli = "claude" }

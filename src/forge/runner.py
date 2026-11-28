@@ -12,12 +12,17 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import mean
+from tempfile import TemporaryDirectory
 from typing import Literal
 from uuid import uuid4
 
 from forge.config import ConfigError, ForgeConfig, HarnessConfig, PinnedSeed
+from forge.evaluator import Evaluation, Score, Verifiable, score_step
 from forge.prompts import ProjectPrompts, PromptStep, validate_project_name
+from forge.sandbox import PROMPT_PATH, TELEMETRY_PATH, SandboxResult, run_isolated, snapshot, verify_sandbox
 from forge.telemetry import ExitReason, Usage, read_telemetry
+
+from .evaluation_probes import ENTRYPOINT
 
 # Runtime caches and repository metadata do not belong in the next snapshot.
 _SKIP_COPY = {".git", "node_modules", ".venv", "target", "__pycache__"}
@@ -47,6 +52,7 @@ class StepResult:
     stdout_log: str | None = None
     stderr_log: str | None = None
     telemetry: Usage = field(default_factory=Usage)
+    evaluation: Score | None = None
 
     @property
     def ok(self) -> bool:
@@ -61,12 +67,17 @@ class StepResult:
         return self.exit_reason == "timeout"
 
     def manifest(self) -> dict[str, object]:
-        return {
+        data = {
             **asdict(self),
             "attempted": self.attempted,
             "timed_out": self.timed_out,
             "telemetry": self.telemetry.manifest(),
         }
+        if self.evaluation is not None:
+            data["evaluation"] = self.evaluation.manifest()
+        else:
+            del data["evaluation"]
+        return data
 
 
 @dataclass(frozen=True)
@@ -82,11 +93,19 @@ class RunResult:
     exit_reason: ExitReason
     steps: tuple[StepResult, ...]
     manifest_path: Path
+    evaluation_revision: str | None = None
+
+    @property
+    def score(self) -> float | None:
+        scores = [step.evaluation for step in self.steps if step.evaluation is not None]
+        if not scores:
+            return None
+        return 0.0 if any(score.status == "tampered" for score in scores) else mean(score.value for score in scores)
 
     def manifest(self) -> dict[str, object]:
         usage = [step.telemetry for step in self.steps if step.attempted]
         costs = [measurement.cost_usd for measurement in usage if measurement.cost_usd is not None]
-        return {
+        data: dict[str, object] = {
             "schema_version": 1,
             "run_id": self.run_id,
             "project": self.project,
@@ -105,6 +124,10 @@ class RunResult:
             "cost_usd_per_attempted_task": mean(costs) if costs and len(costs) == len(usage) else None,
             "steps": [step.manifest() for step in self.steps],
         }
+        if self.score is not None:
+            data["score"] = self.score
+            data["evaluation_revision"] = self.evaluation_revision
+        return data
 
 
 def _write_manifest(path: Path, data: dict[str, object]) -> None:
@@ -163,13 +186,46 @@ def _checkout_seed(seed: PinnedSeed, workspace: Path) -> tuple[str, dict[str, st
     return head, env
 
 
-def _render_command(harness: HarnessConfig, step: PromptStep, telemetry_path: Path) -> tuple[str, ...]:
-    fields = {
-        "prompt": step.text(),
-        "prompt_path": str(step.path.resolve()),
-        "telemetry_path": str(telemetry_path),
-    }
+def _render_command(harness: HarnessConfig, prompt: str, prompt_path: str, telemetry_path: str) -> tuple[str, ...]:
+    fields = {"prompt": prompt, "prompt_path": prompt_path, "telemetry_path": telemetry_path}
     return tuple(_PLACEHOLDER.sub(lambda match: fields[match[1]], part) for part in harness.command)
+
+
+@dataclass(frozen=True)
+class AgentEnvironment:
+    variables: dict[str, str] = field(default_factory=dict)
+
+
+def _run_evaluated_harness(
+    harness: HarnessConfig,
+    command: tuple[str, ...],
+    prompt: str,
+    workspace: Path,
+    timeout: float,
+    environment: AgentEnvironment,
+) -> tuple[SandboxResult, Usage, ExitReason | None]:
+    executable = shutil.which(command[0])
+    if executable is None:
+        raise ConfigError(f"harness executable not found: {command[0]}")
+    with TemporaryDirectory(prefix="forge-agent-") as directory:
+        prompt_file = Path(directory) / "prompt.md"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        telemetry = Path(directory) / "io"
+        telemetry.mkdir()
+        completed = run_isolated(
+            command,
+            workspace,
+            timeout,
+            prompt=prompt_file,
+            telemetry=telemetry,
+            harness_executable=Path(executable).resolve(),
+            variables=environment.variables,
+        )
+        usage, reason = read_telemetry(
+            telemetry / "telemetry.json",
+            completed.stdout if harness.telemetry_format == "claude-json" else b"",
+        )
+    return completed, usage, reason
 
 
 def _run_step(
@@ -180,6 +236,8 @@ def _run_step(
     workspace: Path,
     previous: Path | None,
     meta_dir: Path,
+    agent_environment: AgentEnvironment | None,
+    interface: str | None,
 ) -> StepResult:
     """Attempt a step and persist subprocess logs even on failure."""
     name = workspace.name
@@ -193,27 +251,58 @@ def _run_step(
     stderr = b""
     starting_head = None
     env = None
+    telemetry = Usage()
+    reported_reason = None
+    tampered = False
     try:
-        _seed_workspace(previous, workspace)
+        if agent_environment is not None and previous is not None:
+            snapshot(previous, workspace)
+        else:
+            _seed_workspace(previous, workspace)
         if step.index == 0 and (seed := config.seeds.get(result.project)) is not None:
             starting_head, env = _checkout_seed(seed, workspace)
-        command = _render_command(harness, step, telemetry_path)
-        completed = subprocess.run(
-            command,
-            cwd=workspace,
-            env=env,
-            capture_output=True,
-            timeout=config.step_timeout_s,
-            check=False,
-        )
-        exit_code = completed.returncode
-        stdout, stderr = completed.stdout, completed.stderr
+        prompt = step.text()
+        if agent_environment is None:
+            command = _render_command(harness, prompt, str(step.path.resolve()), str(telemetry_path))
+            completed = subprocess.run(
+                command,
+                cwd=workspace,
+                env=env,
+                capture_output=True,
+                timeout=config.step_timeout_s,
+                check=False,
+            )
+            exit_code = completed.returncode
+            stdout, stderr = completed.stdout, completed.stderr
+        else:
+            if interface is not None:
+                prompt += (
+                    f"\n\n## Forge evaluation interface\n\nExpose the product through an executable ./{ENTRYPOINT} "
+                    "in the repository root. Forge tests its public commands or HTTP endpoints from outside "
+                    "the sandbox. Each case starts in a fresh workspace with networking disabled.\n\n"
+                    f"{interface}\n"
+                )
+            command = _render_command(harness, prompt, PROMPT_PATH, TELEMETRY_PATH)
+            isolated, telemetry, reported_reason = _run_evaluated_harness(
+                harness,
+                command,
+                prompt,
+                workspace,
+                config.step_timeout_s,
+                agent_environment,
+            )
+            exit_code = isolated.returncode
+            stdout, stderr = isolated.stdout, isolated.stderr
+            tampered = isolated.tampered
+            if exit_code is None:
+                exit_reason = "timeout"
     except subprocess.TimeoutExpired as e:
         exit_reason = "timeout"
         stdout = e.stdout or b""
         stderr = e.stderr or b""
     except ConfigError as e:
-        shutil.rmtree(workspace)
+        if starting_head is None and command is None and step.index == 0 and result.project in config.seeds:
+            shutil.rmtree(workspace)
         stderr = str(e).encode(errors="backslashreplace")
     except FileNotFoundError as e:
         stderr = f"harness input or executable not found: {e}".encode(errors="backslashreplace")
@@ -221,13 +310,16 @@ def _run_step(
         stderr = f"could not prepare or start harness: {e}".encode(errors="backslashreplace")
 
     duration = time.monotonic() - clock_start
-    telemetry, reported_reason = read_telemetry(
-        telemetry_path, stdout if harness.telemetry_format == "claude-json" else b""
-    )
+    if agent_environment is None:
+        telemetry, reported_reason = read_telemetry(
+            telemetry_path, stdout if harness.telemetry_format == "claude-json" else b""
+        )
     if exit_code is not None:
         exit_reason = "ok" if exit_code == 0 else "crash"
         if reported_reason is not None and exit_code >= 0:
             exit_reason = reported_reason
+    if tampered:
+        exit_reason = "gate_fail"
 
     stdout_log = f"{name}.stdout.txt"
     stderr_log = f"{name}.stderr.txt"
@@ -245,6 +337,7 @@ def _run_step(
         stdout_log=stdout_log,
         stderr_log=stderr_log,
         telemetry=telemetry,
+        evaluation=Score("tampered") if tampered else None,
     )
 
 
@@ -253,6 +346,9 @@ def run_project(
     project_prompts: ProjectPrompts,
     harness_name: str | None = None,
     through_step: int | None = None,
+    *,
+    evaluation: Evaluation | None = None,
+    agent_environment: AgentEnvironment | None = None,
 ) -> RunResult:
     """Run a trajectory in a fresh directory and record every planned step.
 
@@ -262,6 +358,10 @@ def run_project(
     project = project_prompts.project
     validate_project_name(project)
     harness = config.harness(harness_name)
+    plans = evaluation.plans(project_prompts) if evaluation is not None else ()
+    if evaluation is not None:
+        verify_sandbox(config.workspace_root)
+        agent_environment = agent_environment or AgentEnvironment()
     started = datetime.now(tz=UTC)
     clock_start = time.monotonic()
     run_id = str(uuid4())
@@ -273,18 +373,39 @@ def run_project(
     results: list[StepResult] = []
     previous: Path | None = None
     exit_reason: ExitReason = "ok"
-    for step in project_prompts.steps:
+    for position, step in enumerate(project_prompts.steps):
         result = StepResult(run_id, project, harness.name, step.index, step.name, str(step.path))
         workspace = run_root / f"step-{step.index:02d}-{step.name}"
+        plan = plans[position] if evaluation is not None else None
+        points = len(plan.cases) if isinstance(plan, Verifiable) else len(plan.rubric) if plan is not None else 0
         if through_step is not None and step.index > through_step:
             result = replace(result, skip_reason="through_step")
         elif exit_reason != "ok":
             result = replace(result, skip_reason="prior_step_failed")
         else:
-            result = _run_step(config, harness, step, result, workspace, previous, meta_dir)
+            interface = plan.interface if isinstance(plan, Verifiable) else None
+            result = _run_step(
+                config, harness, step, result, workspace, previous, meta_dir, agent_environment, interface
+            )
+            if plan is not None and evaluation is not None and result.evaluation is None:
+                if not result.ok:
+                    result = replace(result, evaluation=Score("failed", total=points))
+                else:
+                    try:
+                        score = score_step(workspace, evaluation, project, position)
+                    except (ConfigError, OSError, ValueError) as e:
+                        (meta_dir / f"{workspace.name}.evaluation.stderr.txt").write_text(str(e), encoding="utf-8")
+                        result = replace(result, exit_reason="harness_error", evaluation=Score("error", total=points))
+                    else:
+                        reason = "gate_fail" if score.status in {"gate_fail", "tampered"} else "ok"
+                        result = replace(result, exit_reason=reason, evaluation=score)
             assert result.exit_reason is not None
             exit_reason = result.exit_reason
             previous = workspace
+        if plan is not None and not result.attempted:
+            result = replace(result, evaluation=Score("skipped", total=points))
+        if result.evaluation is not None and result.evaluation.status == "tampered":
+            result = replace(result, evaluation=Score("tampered", total=points))
         _write_manifest(meta_dir / f"{workspace.name}.json", result.manifest())
         results.append(result)
 
@@ -298,6 +419,7 @@ def run_project(
         exit_reason=exit_reason,
         steps=tuple(results),
         manifest_path=meta_dir / "run.json",
+        evaluation_revision=evaluation.revision if evaluation is not None else None,
     )
     _write_manifest(run.manifest_path, run.manifest())
     return run

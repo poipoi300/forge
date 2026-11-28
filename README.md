@@ -200,6 +200,70 @@ each unit. `cost_usd_per_attempted_task` divides measured dollars by all
 attempted steps, including failures, and is null when any attempt lacks
 dollar coverage or when there were no attempts.
 
+### Score a trajectory
+
+Evaluated runs need Linux with [Bubblewrap](https://github.com/containers/bubblewrap),
+working unprivileged user namespaces, and `prlimit`. Use a private evaluator
+bundle owned by the operator:
+
+```sh
+uv run --locked forge run habit-tracker --evaluation evaluation/demo.json --harness fixture --through-step 0
+```
+
+The checked-in offline harness supplies the working initial habit tracker.
+The initial step scores `1.0` and the trajectory scores `0.25` because the
+other three steps are capped. For a live comparison, choose an offline agent
+from `forge.toml` and supply your private bundle with `--evaluation`.
+
+Forge mounts the agent workspace, prompt, and telemetry inbox in a fresh
+sandbox. Configure the named harness in `forge.toml` to run offline. The agent
+starts with a clean home directory and can receive named environment variables
+through `--agent-env`. Candidate probes run in fresh copies of the submitted
+workspace. Both sandboxes have isolated networks. Dependencies must be
+available in the system toolchain or the submitted workspace. For arbitrary
+untrusted workloads, run Forge on a dedicated worker with aggregate resource
+quotas for the workspace, memory, and process count.
+
+The bundle is JSON with a `projects` object keyed by project slug. Each value
+is an array of step plans in prompt order, including any steps skipped by
+`--through-step`. A step plan has one of these forms.
+
+- **Verifiable** uses `interface` for the public product interface, `gate_files`
+  for required workspace-relative files, and `cases` for the private probes.
+  The agent exposes the app through an executable `./forge-app`. Forge checks
+  that required files are regular, at most 2 MiB, and free of merge markers.
+  Each case earns one point when all of its probes pass. A gate rejection
+  zeros the step.
+  - CLI cases specify `commands` as an array of `args` arrays wrapped in
+    objects. Each runs as a new process against the same case workspace.
+    Commands may assert exact `json` output and use `contains` or `excludes` to
+    check substrings in generated files. A case may supply initial `files` as
+    a mapping of relative path to contents.
+  - HTTP cases specify `sessions` as arrays of HTTP requests. Each session
+    starts the server with `./forge-app serve --unix-socket PATH` and uses the
+    same case workspace. Requests specify `method`, `path`, and expected
+    `status`, with optional `body`, `headers`, `json`, `response_headers`, and
+    `capture` to bind JSON response fields for use in later URL paths.
+- **Judgment** uses `rubric` for a list of pass criteria and `artifacts` for
+  workspace-relative text files. Set a top-level `judge` argv array to a trusted
+  judge that reads its rubric and artifacts from stdin. It receives no run ID,
+  harness, workspace path, or telemetry and must return one JSON boolean per
+  criterion. Run the judge without tools that can act on artifact instructions.
+
+Forge scores each step in a separate process outside the agent and candidate
+sandboxes. Each step's score is the fraction of its cases or criteria passed.
+The trajectory score averages all planned steps, with failed and skipped
+steps scoring zero. Writes to the reserved `/forge-evaluation` namespace by
+the harness or candidate invalidate the entire trajectory. Its watched files
+are empty decoys. Keep the real bundle outside the runner workspaces, seeded
+repositories, and the sandbox's system mounts. Keep judge credentials and
+active test cases private.
+
+[The demonstration bundle](evaluation/demo.json) supplies 48 example cases
+across 24 of the 48 existing prompt steps. Use its interfaces as examples and
+choose private cases for actual comparisons. The run manifest records the
+trajectory score, bundle SHA-256, and each step's status and point counts.
+
 ## Start a task from a pinned commit
 
 Add a seed for the project in `forge.toml`. For a project with a prompt at

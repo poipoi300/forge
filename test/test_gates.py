@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 import yaml
 
-from forge.gates import DETERMINISTIC_GATES, GateStage, gates_for_stage
+from forge.gates import CI_LINUX_PACKAGES, DETERMINISTIC_GATES, GateStage, gates_for_stage
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PUBLISHED = yaml.safe_load((REPO_ROOT / ".pre-commit-hooks.yaml").read_text(encoding="utf-8"))
@@ -85,6 +85,7 @@ def test_ci_calls_the_published_workflow_on_this_checkout() -> None:
     assert ci["permissions"] == {"contents": "read"}
     (job,) = ci["jobs"].values()
     assert job["uses"] == "./.github/workflows/gates.yml"
+    assert tuple(job["with"]["apt-packages"].split()) == CI_LINUX_PACKAGES
 
 
 def steps_by_run(job: dict[str, Any]) -> dict[str, dict[str, Any]]:

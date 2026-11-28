@@ -20,3 +20,4 @@ jobs:
     with:
       os: '["ubuntu-24.04"]'
       scanners: true
+      apt-packages: bubblewrap

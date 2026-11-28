@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -19,9 +20,10 @@ from tempfile import mkdtemp
 
 from forge.config import ConfigError, load_config
 from forge.doctor import check_requirements, format_report, terminal_text
+from forge.evaluator import load_evaluation
 from forge.prompts import ProjectPrompts, PromptError, PromptStep, discover_projects, validate_project_name
 from forge.requirements import load_project_requirements
-from forge.runner import RunResult, run_project
+from forge.runner import AgentEnvironment, RunResult, run_project
 
 
 def _repo_root() -> Path:
@@ -38,6 +40,8 @@ def _report(run: RunResult) -> None:
         cost = step.telemetry.cost_usd
         cost_label = "unknown USD cost" if cost is None else f"{cost:g} USD"
         print(f"{label}: {step.exit_reason} in {step.duration_s}s ({cost_label}) -> {step.workspace}")
+    if run.score is not None:
+        print(f"  trajectory score: {run.score:.3f}")
 
 
 def _custom_project(prompt_text: str, name: str, scratch_dir: Path) -> ProjectPrompts:
@@ -69,6 +73,10 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--harness", help="harness from forge.toml (default: [runner] default_harness)")
     run.add_argument("--through-step", type=int, help="stop after this step index (0 = initial only)")
     run.add_argument("--repeat", type=int, default=1, help="number of independent runs per project (default: 1)")
+    run.add_argument("--evaluation", type=Path, help="score with a private evaluator bundle (Linux Bubblewrap)")
+    run.add_argument(
+        "--agent-env", action="append", default=[], metavar="NAME", help="pass one host variable to the evaluated agent"
+    )
 
     args = parser.parse_args(argv)
     root = _repo_root()
@@ -94,6 +102,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.repeat < 1:
         run.error("--repeat must be a positive integer")
+    if args.evaluation is None and args.agent_env:
+        run.error("--agent-env requires --evaluation")
+    try:
+        evaluation = load_evaluation(args.evaluation, config.workspace_root) if args.evaluation is not None else None
+        variables = {name: os.environ[name] for name in args.agent_env}
+    except (ConfigError, KeyError) as e:
+        print(f"error: {terminal_text(str(e))}", file=sys.stderr)
+        return 2
+    agent_environment = AgentEnvironment(variables) if evaluation is not None else None
 
     if args.prompt:
         if args.projects or args.all:
@@ -123,7 +140,14 @@ def main(argv: list[str] | None = None) -> int:
     for project_prompts in selected:
         for _ in range(args.repeat):
             try:
-                result = run_project(config, project_prompts, args.harness, args.through_step)
+                result = run_project(
+                    config,
+                    project_prompts,
+                    args.harness,
+                    args.through_step,
+                    evaluation=evaluation,
+                    agent_environment=agent_environment,
+                )
             except (ConfigError, PromptError, OSError) as e:
                 print(f"error: {project_prompts.project}: {e}", file=sys.stderr)
                 any_failed = True

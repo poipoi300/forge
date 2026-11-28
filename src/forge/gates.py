@@ -53,6 +53,9 @@ DETERMINISTIC_GATES: tuple[Gate, ...] = (
     Gate("mypy", GateStage.COMMIT),
 )
 
+# Forge's own CI uses real namespaces for the evaluator integration tests.
+CI_LINUX_PACKAGES = ("bubblewrap",)
+
 
 def gates_for_stage(stage: GateStage) -> tuple[Gate, ...]:
     """Return the gates that run at the given hook stage."""

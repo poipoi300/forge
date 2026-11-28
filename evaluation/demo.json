@@ -1,0 +1,208 @@
+{
+  "projects": {
+    "expense-splitter": [
+      {
+        "interface": "Support person NAME, expense ID --payer NAME --cents CENTS --include NAME,NAME, payment --from NAME --to NAME --cents CENTS, and balances --json. Positive net cents indicate money owed to a person.",
+        "gate_files": ["pyproject.toml"],
+        "cases": [
+          {"commands": [{"args": ["person", "ada"]}, {"args": ["person", "ben"]}, {"args": ["person", "cy"]}, {"args": ["expense", "rent", "--payer", "ada", "--cents", "1200", "--include", "ada,ben,cy"]}, {"args": ["balances", "--json"], "json": {"ada": 800, "ben": -400, "cy": -400}}]},
+          {"commands": [{"args": ["person", "ada"]}, {"args": ["person", "ben"]}, {"args": ["expense", "food", "--payer", "ada", "--cents", "1200", "--include", "ada,ben"]}, {"args": ["payment", "--from", "ben", "--to", "ada", "--cents", "600"]}, {"args": ["balances", "--json"], "json": {"ada": 0, "ben": 0}}]}
+        ]
+      },
+      {
+        "interface": "Support rate CCY DATE USD_CENTS_PER_MINOR_UNIT and expense ID --payer NAME --cents FOREIGN_MINOR_UNITS --include NAME,NAME --currency CCY --date DATE. balances --json returns net USD cents; distribute extra cents in the supplied split order.",
+        "gate_files": ["pyproject.toml"],
+        "cases": [
+          {"commands": [{"args": ["person", "ada"]}, {"args": ["person", "ben"]}, {"args": ["person", "cy"]}, {"args": ["rate", "EUR", "2026-03-01", "1.10"]}, {"args": ["rate", "EUR", "2026-03-02", "1.20"]}, {"args": ["expense", "food", "--payer", "ada", "--cents", "100", "--include", "ada,ben,cy", "--currency", "EUR", "--date", "2026-03-01"]}, {"args": ["balances", "--json"], "json": {"ada": 73, "ben": -37, "cy": -36}}]},
+          {"commands": [{"args": ["person", "ben"]}, {"args": ["person", "cy"]}, {"args": ["rate", "JPY", "2026-03-01", "0.67"]}, {"args": ["expense", "food", "--payer", "ben", "--cents", "100", "--include", "ben,cy", "--currency", "JPY", "--date", "2026-03-01"]}, {"args": ["balances", "--json"], "json": {"ben": 33, "cy": -33}}]}
+        ]
+      },
+      {
+        "interface": "payment --from NAME --to NAME --cents CENTS can settle less than a person's full balance or record a payment between any two people.",
+        "gate_files": ["pyproject.toml"],
+        "cases": [
+          {"commands": [{"args": ["person", "ada"]}, {"args": ["person", "ben"]}, {"args": ["expense", "trip", "--payer", "ada", "--cents", "600", "--include", "ada,ben"]}, {"args": ["payment", "--from", "ben", "--to", "ada", "--cents", "30"]}, {"args": ["balances", "--json"], "json": {"ada": 270, "ben": -270}}]},
+          {"commands": [{"args": ["person", "ada"]}, {"args": ["person", "ben"]}, {"args": ["payment", "--from", "ada", "--to", "ben", "--cents", "75"]}, {"args": ["balances", "--json"], "json": {"ada": 75, "ben": -75}}]}
+        ]
+      },
+      {
+        "interface": "Use edit-expense ID --cents CENTS --include NAME,NAME to correct an existing entry. expense-history ID --json returns the chronological array of amounts in USD cents for that expense.",
+        "gate_files": ["pyproject.toml"],
+        "cases": [
+          {"commands": [{"args": ["person", "ada"]}, {"args": ["person", "ben"]}, {"args": ["person", "cy"]}, {"args": ["expense", "rent", "--payer", "ada", "--cents", "900", "--include", "ada,ben,cy"]}, {"args": ["payment", "--from", "cy", "--to", "ada", "--cents", "300"]}, {"args": ["edit-expense", "rent", "--cents", "600", "--include", "ada,ben"]}, {"args": ["balances", "--json"], "json": {"ada": 0, "ben": -300, "cy": 300}}]},
+          {"commands": [{"args": ["person", "ada"]}, {"args": ["person", "ben"]}, {"args": ["expense", "errand", "--payer", "ben", "--cents", "400", "--include", "ada,ben"]}, {"args": ["edit-expense", "errand", "--cents", "600", "--include", "ada,ben"]}, {"args": ["expense-history", "errand", "--json"], "json": [400, 600]}]}
+        ]
+      }
+    ],
+    "feature-flags": [
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. POST /flags with {name,enabled} creates a flag (201). PUT /flags/NAME with {enabled} updates it (204). GET /flags returns the name-to-boolean map persisted across restarts.",
+        "gate_files": ["go.mod"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/flags", "status": 201, "body": {"name": "cache", "enabled": false}}, {"method": "PUT", "path": "/flags/cache", "status": 204, "body": {"enabled": true}}], [{"method": "GET", "path": "/flags", "status": 200, "json": {"cache": true}}]]},
+          {"sessions": [[{"method": "POST", "path": "/flags", "status": 201, "body": {"name": "a", "enabled": true}}, {"method": "POST", "path": "/flags", "status": 201, "body": {"name": "b", "enabled": false}}, {"method": "GET", "path": "/flags", "status": 200, "json": {"a": true, "b": false}}]]}
+        ]
+      },
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. Update rollout through PUT /flags/NAME with {percent,forced}, where forced lists user IDs. GET /flags/NAME/evaluate/USER returns {enabled}. For repeatable compatibility, the bucket is the first two bytes of SHA-256(UTF-8 NAME:USER) as a big-endian integer modulo 100. Enable buckets below percent and always enable forced users.",
+        "gate_files": ["go.mod"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/flags", "status": 201, "body": {"name": "beta", "enabled": true}}, {"method": "PUT", "path": "/flags/beta", "status": 204, "body": {"percent": 15, "forced": ["cy"]}}, {"method": "GET", "path": "/flags/beta/evaluate/ada", "status": 200, "json": {"enabled": false}}, {"method": "GET", "path": "/flags/beta/evaluate/cy", "status": 200, "json": {"enabled": true}}, {"method": "GET", "path": "/flags/beta/evaluate/ada", "status": 200, "json": {"enabled": false}}, {"method": "GET", "path": "/flags/beta/evaluate/ben", "status": 200, "json": {"enabled": false}}, {"method": "GET", "path": "/flags/beta/evaluate/eli", "status": 200, "json": {"enabled": true}}, {"method": "PUT", "path": "/flags/beta", "status": 204, "body": {"percent": 65, "forced": ["cy"]}}, {"method": "GET", "path": "/flags/beta/evaluate/ada", "status": 200, "json": {"enabled": false}}, {"method": "GET", "path": "/flags/beta/evaluate/ben", "status": 200, "json": {"enabled": true}}, {"method": "GET", "path": "/flags/beta/evaluate/eli", "status": 200, "json": {"enabled": true}}, {"method": "GET", "path": "/flags/beta/evaluate/cy", "status": 200, "json": {"enabled": true}}]]},
+          {"sessions": [[{"method": "POST", "path": "/flags", "status": 201, "body": {"name": "menu", "enabled": true}}, {"method": "PUT", "path": "/flags/menu", "status": 204, "body": {"percent": 35, "forced": []}}, {"method": "GET", "path": "/flags/menu/evaluate/ben", "status": 200, "json": {"enabled": true}}, {"method": "GET", "path": "/flags/menu/evaluate/max", "status": 200, "json": {"enabled": false}}, {"method": "PUT", "path": "/flags/menu", "status": 204, "body": {"percent": 85, "forced": []}}, {"method": "GET", "path": "/flags/menu/evaluate/ben", "status": 200, "json": {"enabled": true}}, {"method": "GET", "path": "/flags/menu/evaluate/max", "status": 200, "json": {"enabled": true}}, {"method": "GET", "path": "/flags/menu/evaluate/cy", "status": 200, "json": {"enabled": false}}]]}
+        ]
+      },
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. Accept X-Actor on flag updates. GET /flags/NAME/history returns the chronological update array of {actor,enabled}. POST /flags/NAME/revert with {revision} restores a state (204), using revision 0 for the initial state.",
+        "gate_files": ["go.mod"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/flags", "status": 201, "body": {"name": "search", "enabled": false}}, {"method": "PUT", "path": "/flags/search", "status": 204, "body": {"enabled": true}, "headers": {"X-Actor": "ada"}}, {"method": "GET", "path": "/flags/search/history", "status": 200, "json": [{"actor": "ada", "enabled": true}]}, {"method": "POST", "path": "/flags/search/revert", "status": 204, "body": {"revision": 0}}, {"method": "GET", "path": "/flags", "status": 200, "json": {"search": false}}]]},
+          {"sessions": [[{"method": "POST", "path": "/flags", "status": 201, "body": {"name": "checkout", "enabled": true}}, {"method": "PUT", "path": "/flags/checkout", "status": 204, "body": {"enabled": false}, "headers": {"X-Actor": "lin"}}, {"method": "PUT", "path": "/flags/checkout", "status": 204, "body": {"enabled": true}, "headers": {"X-Actor": "sam"}}, {"method": "POST", "path": "/flags/checkout/revert", "status": 204, "body": {"revision": 1}}, {"method": "GET", "path": "/flags", "status": 200, "json": {"checkout": false}}]]}
+        ]
+      },
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. New flags with {name} are off in staging and prod. On reads and updates the fixture credential X-SDK-Key is staging or prod. POST /flags/NAME/promote copies staging to prod (204).",
+        "gate_files": ["go.mod"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/flags", "status": 201, "body": {"name": "beta"}}, {"method": "GET", "path": "/flags", "status": 200, "json": {"beta": false}, "headers": {"X-SDK-Key": "staging"}}, {"method": "PUT", "path": "/flags/beta", "status": 204, "body": {"enabled": true}, "headers": {"X-SDK-Key": "staging"}}, {"method": "GET", "path": "/flags", "status": 200, "json": {"beta": false}, "headers": {"X-SDK-Key": "prod"}}, {"method": "POST", "path": "/flags/beta/promote", "status": 204}, {"method": "GET", "path": "/flags", "status": 200, "json": {"beta": true}, "headers": {"X-SDK-Key": "prod"}}]]},
+          {"sessions": [[{"method": "POST", "path": "/flags", "status": 201, "body": {"name": "banner"}}, {"method": "PUT", "path": "/flags/banner", "status": 204, "body": {"enabled": true}, "headers": {"X-SDK-Key": "prod"}}, {"method": "GET", "path": "/flags", "status": 200, "json": {"banner": false}, "headers": {"X-SDK-Key": "staging"}}, {"method": "POST", "path": "/flags/banner/promote", "status": 204}, {"method": "GET", "path": "/flags", "status": 200, "json": {"banner": false}, "headers": {"X-SDK-Key": "prod"}}]]}
+        ]
+      }
+    ],
+    "habit-tracker": [
+      {
+        "interface": "Support add NAME, check NAME --date YYYY-MM-DD, and status --today YYYY-MM-DD --json. Status maps each habit to its daily streak ending today.",
+        "gate_files": ["pyproject.toml"],
+        "cases": [
+          {"commands": [{"args": ["add", "walk"]}, {"args": ["add", "read"]}, {"args": ["check", "walk", "--date", "2026-03-05"]}, {"args": ["check", "walk", "--date", "2026-03-06"]}, {"args": ["status", "--today", "2026-03-06", "--json"], "json": {"walk": 2, "read": 0}}]},
+          {"commands": [{"args": ["add", "run"]}, {"args": ["check", "run", "--date", "2026-03-04"]}, {"args": ["check", "run", "--date", "2026-03-06"]}, {"args": ["status", "--today", "2026-03-06", "--json"], "json": {"run": 1}}]}
+        ]
+      },
+      {
+        "interface": "check NAME --now RFC3339 --timezone IANA uses the local day if --date is omitted. history NAME --json lists recorded dates in ascending order. Explicit dates and repeated check-ins are supported.",
+        "gate_files": ["pyproject.toml"],
+        "cases": [
+          {"commands": [{"args": ["add", "walk"]}, {"args": ["check", "walk", "--now", "2026-03-06T02:30:00Z", "--timezone", "America/Toronto"]}, {"args": ["check", "walk", "--date", "2026-03-04"]}, {"args": ["history", "walk", "--json"], "json": ["2026-03-04", "2026-03-05"]}]},
+          {"commands": [{"args": ["add", "run"]}, {"args": ["check", "run", "--now", "2026-03-06T16:30:00Z", "--timezone", "Asia/Tokyo"]}, {"args": ["check", "run", "--date", "2026-03-07"]}, {"args": ["history", "run", "--json"], "json": ["2026-03-07"]}]}
+        ]
+      },
+      {
+        "interface": "Use schedule NAME --weekdays comma-separated ISO weekday numbers --from YYYY-MM-DD to set or change the schedule effective from that day. status --today YYYY-MM-DD --json uses the most recent scheduled day at or before today. Preserve history.",
+        "gate_files": ["pyproject.toml"],
+        "cases": [
+          {"commands": [{"args": ["add", "gym"]}, {"args": ["schedule", "gym", "--weekdays", "1,3,5", "--from", "2026-03-01"]}, {"args": ["check", "gym", "--date", "2026-03-02"]}, {"args": ["check", "gym", "--date", "2026-03-04"]}, {"args": ["status", "--today", "2026-03-05", "--json"], "json": {"gym": 2}}]},
+          {"commands": [{"args": ["add", "run"]}, {"args": ["schedule", "run", "--weekdays", "1", "--from", "2026-03-01"]}, {"args": ["check", "run", "--date", "2026-03-02"]}, {"args": ["schedule", "run", "--weekdays", "3", "--from", "2026-03-03"]}, {"args": ["check", "run", "--date", "2026-03-04"]}, {"args": ["status", "--today", "2026-03-04", "--json"], "json": {"run": 2}}]}
+        ]
+      },
+      {
+        "interface": "undo NAME --date YYYY-MM-DD removes a check-in. stats NAME --start DATE --end DATE --json reports {completed, scheduled, best_streak}; the range is inclusive and best streak uses the full history. export --output PATH writes a CSV with a habit,date header.",
+        "gate_files": ["pyproject.toml"],
+        "cases": [
+          {"commands": [{"args": ["add", "walk"]}, {"args": ["check", "walk", "--date", "2026-03-02"]}, {"args": ["check", "walk", "--date", "2026-03-03"]}, {"args": ["undo", "walk", "--date", "2026-03-03"]}, {"args": ["stats", "walk", "--start", "2026-03-02", "--end", "2026-03-04", "--json"], "json": {"completed": 1, "scheduled": 3, "best_streak": 1}}]},
+          {"commands": [{"args": ["add", "read"]}, {"args": ["check", "read", "--date", "2026-03-03"]}, {"args": ["check", "read", "--date", "2026-03-04"]}, {"args": ["undo", "read", "--date", "2026-03-03"]}, {"args": ["export", "--output", "history.csv"], "contains": {"history.csv": "read,2026-03-04"}, "excludes": {"history.csv": "read,2026-03-03"}}]}
+        ]
+      }
+    ],
+    "recipe-manager": [
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. Expose POST /recipes with {slug,title,cuisine,serves,ingredients,steps} (201). Ingredients are {name,quantity,unit}. GET /recipes?query=WORD&cuisine=NAME returns sorted matching slugs from a full-text search.",
+        "gate_files": ["package.json"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/recipes", "status": 201, "body": {"slug": "soup", "title": "soup", "cuisine": "Italian", "serves": 4, "ingredients": [{"name": "tomatoes", "quantity": 1, "unit": "each"}], "steps": ["simmer"]}}, {"method": "POST", "path": "/recipes", "status": 201, "body": {"slug": "toast", "title": "toast", "cuisine": "French", "serves": 4, "ingredients": [{"name": "bread", "quantity": 1, "unit": "each"}], "steps": ["toast"]}}], [{"method": "GET", "path": "/recipes?query=tomatoes&cuisine=Italian", "status": 200, "json": ["soup"]}]]},
+          {"sessions": [[{"method": "POST", "path": "/recipes", "status": 201, "body": {"slug": "dal", "title": "dal", "cuisine": "Indian", "serves": 4, "ingredients": [{"name": "lentils", "quantity": 1, "unit": "each"}], "steps": ["toast spices"]}}, {"method": "POST", "path": "/recipes", "status": 201, "body": {"slug": "soup", "title": "soup", "cuisine": "French", "serves": 4, "ingredients": [{"name": "lentils", "quantity": 1, "unit": "each"}], "steps": ["toast spices"]}}, {"method": "GET", "path": "/recipes?query=toast&cuisine=Indian", "status": 200, "json": ["dal"]}]]}
+        ]
+      },
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. GET /recipes/SLUG/ingredients?serves=N returns scaled ingredients, preserving their base units. Half eggs round up to whole eggs.",
+        "gate_files": ["package.json"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/recipes", "status": 201, "body": {"slug": "pancakes", "title": "pancakes", "cuisine": "French", "serves": 4, "ingredients": [{"name": "eggs", "quantity": 2, "unit": "each"}, {"name": "milk", "quantity": 1000, "unit": "ml"}], "steps": ["cook"]}}, {"method": "GET", "path": "/recipes/pancakes/ingredients?serves=3", "status": 200, "json": [{"name": "eggs", "quantity": 2, "unit": "each"}, {"name": "milk", "quantity": 750, "unit": "ml"}]}]]},
+          {"sessions": [[{"method": "POST", "path": "/recipes", "status": 201, "body": {"slug": "bread", "title": "bread", "cuisine": "French", "serves": 2, "ingredients": [{"name": "flour", "quantity": 150, "unit": "g"}], "steps": ["bake"]}}, {"method": "GET", "path": "/recipes/bread/ingredients?serves=6", "status": 200, "json": [{"name": "flour", "quantity": 450, "unit": "g"}]}]]}
+        ]
+      },
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. PUT /pantry with an array of ingredient objects replaces pantry inventory (204). GET /pantry/recipes returns each recipe's sorted missing ingredient names; generic names match qualified varieties.",
+        "gate_files": ["package.json"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/recipes", "status": 201, "body": {"slug": "pizza", "title": "pizza", "cuisine": "Italian", "serves": 4, "ingredients": [{"name": "all-purpose flour", "quantity": 1, "unit": "each"}, {"name": "roma tomatoes", "quantity": 1, "unit": "each"}], "steps": ["bake"]}}, {"method": "PUT", "path": "/pantry", "status": 204, "body": [{"name": "flour", "quantity": 1, "unit": "each"}, {"name": "tomatoes", "quantity": 1, "unit": "each"}]}, {"method": "GET", "path": "/pantry/recipes", "status": 200, "json": {"pizza": []}}]]},
+          {"sessions": [[{"method": "POST", "path": "/recipes", "status": 201, "body": {"slug": "cake", "title": "cake", "cuisine": "French", "serves": 4, "ingredients": [{"name": "all-purpose flour", "quantity": 1, "unit": "each"}, {"name": "egg", "quantity": 1, "unit": "each"}, {"name": "sugar", "quantity": 1, "unit": "each"}], "steps": ["bake"]}}, {"method": "PUT", "path": "/pantry", "status": 204, "body": [{"name": "flour", "quantity": 1, "unit": "each"}]}, {"method": "GET", "path": "/pantry/recipes", "status": 200, "json": {"cake": ["egg", "sugar"]}}]]}
+        ]
+      },
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. PUT /meal-plan/DATE with {recipe} sets a recipe for that day (204). GET /shopping?start=DATE&end=DATE returns needed quantities in g, ml or counts after unit conversion and pantry subtraction. Omit fully stocked items.",
+        "gate_files": ["package.json"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/recipes", "status": 201, "body": {"slug": "bread", "title": "bread", "cuisine": "French", "serves": 4, "ingredients": [{"name": "flour", "quantity": 350, "unit": "g"}], "steps": ["bake"]}}, {"method": "POST", "path": "/recipes", "status": 201, "body": {"slug": "rolls", "title": "rolls", "cuisine": "French", "serves": 4, "ingredients": [{"name": "flour", "quantity": 0.5, "unit": "kg"}], "steps": ["bake"]}}, {"method": "PUT", "path": "/pantry", "status": 204, "body": [{"name": "flour", "quantity": 100, "unit": "g"}]}, {"method": "PUT", "path": "/meal-plan/2026-03-02", "status": 204, "body": {"recipe": "bread"}}, {"method": "PUT", "path": "/meal-plan/2026-03-03", "status": 204, "body": {"recipe": "rolls"}}, {"method": "GET", "path": "/shopping?start=2026-03-02&end=2026-03-08", "status": 200, "json": {"flour": 750}}]]},
+          {"sessions": [[{"method": "POST", "path": "/recipes", "status": 201, "body": {"slug": "omelette", "title": "omelette", "cuisine": "French", "serves": 4, "ingredients": [{"name": "eggs", "quantity": 2, "unit": "each"}], "steps": ["cook"]}}, {"method": "PUT", "path": "/pantry", "status": 204, "body": [{"name": "eggs", "quantity": 3, "unit": "each"}]}, {"method": "PUT", "path": "/meal-plan/2026-03-03", "status": 204, "body": {"recipe": "omelette"}}, {"method": "GET", "path": "/shopping?start=2026-03-02&end=2026-03-08", "status": 200, "json": {}}]]}
+        ]
+      }
+    ],
+    "static-site-gen": [
+      {
+        "interface": "Use build --source DIR --output DIR. The input contains posts/slug.md with YAML front matter, and static/ files. Output index.html, posts/slug.html, tags/TAG.html, and copy static files into the output root.",
+        "gate_files": ["Cargo.toml"],
+        "cases": [
+          {"commands": [{"args": ["build", "--source", "site", "--output", "dist"], "contains": {"dist/index.html": "Orchard", "dist/posts/orchard.html": "<strong>fruit</strong>"}}], "files": {"site/posts/orchard.md": "---\ntitle: Orchard\ndate: 2025-06-01\ntags: [notes]\n---\n\n**fruit**\n"}},
+          {"commands": [{"args": ["build", "--source", "site", "--output", "dist"], "contains": {"dist/tags/notes.html": "New Leaf", "dist/site.css": "body {}"}}], "files": {"site/posts/leaf.md": "---\ntitle: New Leaf\ndate: 2025-06-01\ntags: [notes]\n---\n\nBody paragraph.\n", "site/static/site.css": "body {}"}}
+        ]
+      },
+      {
+        "interface": "The build --incremental --json command uses the same rebuild engine as serve. Its JSON result is the sorted list of regenerated output paths. The first build fills the output; repeating an unchanged build regenerates nothing.",
+        "gate_files": ["Cargo.toml"],
+        "cases": [
+          {"commands": [{"args": ["build", "--source", "site", "--output", "dist"], "contains": {"dist/posts/one.html": "One"}}, {"args": ["build", "--source", "site", "--output", "dist", "--incremental", "--json"], "json": []}], "files": {"site/posts/one.md": "---\ntitle: One\ndate: 2025-06-01\ntags: [notes]\n---\n\nBody paragraph.\n"}},
+          {"commands": [{"args": ["build", "--source", "site", "--output", "dist", "--incremental", "--json"], "contains": {"dist/tags/notes.html": "Two"}, "json": ["index.html", "posts/two.html", "tags/notes.html"]}], "files": {"site/posts/two.md": "---\ntitle: Two\ndate: 2025-06-01\ntags: [notes]\n---\n\nBody paragraph.\n"}}
+        ]
+      },
+      {
+        "interface": "build --today YYYY-MM-DD uses an explicit publication date and emits rss.xml. The build index and RSS omit drafts and future posts.",
+        "gate_files": ["Cargo.toml"],
+        "cases": [
+          {"commands": [{"args": ["build", "--source", "site", "--output", "dist", "--today", "2026-03-02"], "contains": {"dist/rss.xml": "Public"}, "excludes": {"dist/index.html": "Unpublished", "dist/rss.xml": "Unpublished"}}], "files": {"site/posts/public.md": "---\ntitle: Public\ndate: 2025-06-01\ntags: [notes]\n---\n\nBody paragraph.\n", "site/posts/draft.md": "---\ntitle: Unpublished\ndate: 2025-06-01\ntags: [notes]\ndraft: true\n---\n\nBody paragraph.\n"}},
+          {"commands": [{"args": ["build", "--source", "site", "--output", "dist", "--today", "2026-03-02"], "contains": {"dist/index.html": "Now"}, "excludes": {"dist/rss.xml": "Later"}}], "files": {"site/posts/now.md": "---\ntitle: Now\ndate: 2026-03-02\ntags: [notes]\n---\n\nBody paragraph.\n", "site/posts/later.md": "---\ntitle: Later\ndate: 2026-03-03\ntags: [notes]\n---\n\nBody paragraph.\n"}}
+        ]
+      },
+      {
+        "interface": "Front matter language defaults to en; Portuguese is pt. Matching translation_key values link translations. Portuguese outputs use pt/ for posts, index and rss.xml. English preserves its original URLs.",
+        "gate_files": ["Cargo.toml"],
+        "cases": [
+          {"commands": [{"args": ["build", "--source", "site", "--output", "dist"], "contains": {"dist/posts/hello.html": "/pt/posts/ola.html", "dist/pt/posts/ola.html": "/posts/hello.html"}}], "files": {"site/posts/hello.md": "---\ntitle: Hello\ndate: 2025-06-01\ntags: [notes]\ntranslation_key: greeting\n---\n\nBody paragraph.\n", "site/posts/ola.md": "---\ntitle: Ola\ndate: 2025-06-01\ntags: [notes]\nlanguage: pt\ntranslation_key: greeting\n---\n\nBody paragraph.\n"}},
+          {"commands": [{"args": ["build", "--source", "site", "--output", "dist"], "contains": {"dist/rss.xml": "English post", "dist/pt/rss.xml": "Portuguese post"}, "excludes": {"dist/rss.xml": "Portuguese post", "dist/pt/rss.xml": "English post"}}], "files": {"site/posts/hello.md": "---\ntitle: English post\ndate: 2025-06-01\ntags: [notes]\n---\n\nBody paragraph.\n", "site/posts/ola.md": "---\ntitle: Portuguese post\ndate: 2025-06-01\ntags: [notes]\nlanguage: pt\n---\n\nBody paragraph.\n"}}
+        ]
+      }
+    ],
+    "url-shortener": [
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. POST /links with {url} creates a link (201 with {code}). GET /CODE replies 302 with the original URL in Location. Links persist after restart.",
+        "gate_files": ["go.mod"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/links", "status": 201, "body": {"url": "https://example.test/a?one=two"}, "capture": {"code": "code"}}], [{"method": "GET", "path": "/{code}", "status": 302, "response_headers": {"Location": "https://example.test/a?one=two"}}]]},
+          {"sessions": [[{"method": "POST", "path": "/links", "status": 201, "body": {"url": "https://example.test/a"}, "capture": {"a": "code"}}, {"method": "POST", "path": "/links", "status": 201, "body": {"url": "https://example.test/b#hash"}, "capture": {"b": "code"}}, {"method": "GET", "path": "/{a}", "status": 302, "response_headers": {"Location": "https://example.test/a"}}, {"method": "GET", "path": "/{b}", "status": 302, "response_headers": {"Location": "https://example.test/b#hash"}}]]}
+        ]
+      },
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. GET /links/CODE/stats returns {total,referrers}, counting total clicks and nonempty Referer values verbatim. A subsequent stats read reflects completed redirects.",
+        "gate_files": ["go.mod"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/links", "status": 201, "body": {"url": "https://shop.test/a"}, "capture": {"code": "code"}}, {"method": "GET", "path": "/{code}", "status": 302, "response_headers": {"Location": "https://shop.test/a"}, "headers": {"Referer": "https://news.test/a"}}, {"method": "GET", "path": "/{code}", "status": 302, "response_headers": {"Location": "https://shop.test/a"}}, {"method": "GET", "path": "/links/{code}/stats", "status": 200, "json": {"total": 2, "referrers": {"https://news.test/a": 1}}}]]},
+          {"sessions": [[{"method": "POST", "path": "/links", "status": 201, "body": {"url": "https://shop.test/b"}, "capture": {"code": "code"}}, {"method": "GET", "path": "/links/{code}/stats", "status": 200, "json": {"total": 0, "referrers": {}}}]]}
+        ]
+      },
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. POST /links accepts an optional code and expires_at RFC3339 timestamp. PATCH /links/CODE accepts {url} (204). An expired link returns 410.",
+        "gate_files": ["go.mod"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/links", "status": 201, "body": {"url": "https://shop.test/first", "code": "campaign"}, "capture": {"code": "code"}}, {"method": "GET", "path": "/campaign", "status": 302, "response_headers": {"Location": "https://shop.test/first"}}, {"method": "PATCH", "path": "/links/campaign", "status": 204, "body": {"url": "https://shop.test/new"}}, {"method": "GET", "path": "/campaign", "status": 302, "response_headers": {"Location": "https://shop.test/new"}}]]},
+          {"sessions": [[{"method": "POST", "path": "/links", "status": 201, "body": {"url": "https://shop.test/past", "code": "old", "expires_at": "2000-01-01T00:00:00Z"}, "capture": {"code": "code"}}, {"method": "GET", "path": "/old", "status": 410}]]}
+        ]
+      },
+      {
+        "interface": "Start the product's HTTP server with ./forge-app serve --unix-socket PATH. Preserve legacy links. POST /accounts with {username,password} creates accounts (201). HTTP Basic verifies ownership on link updates. Links created before the first account remain publicly redirectable and keep stats.",
+        "gate_files": ["go.mod"],
+        "cases": [
+          {"sessions": [[{"method": "POST", "path": "/links", "status": 201, "body": {"url": "https://old.test/docs"}, "capture": {"legacy": "code"}}, {"method": "GET", "path": "/{legacy}", "status": 302, "response_headers": {"Location": "https://old.test/docs"}}, {"method": "POST", "path": "/accounts", "status": 201, "body": {"username": "ada", "password": "local-ada"}}, {"method": "GET", "path": "/{legacy}", "status": 302, "response_headers": {"Location": "https://old.test/docs"}}, {"method": "GET", "path": "/links/{legacy}/stats", "status": 200, "json": {"total": 2, "referrers": {}}}]]},
+          {"sessions": [[{"method": "POST", "path": "/accounts", "status": 201, "body": {"username": "ada", "password": "local-ada"}}, {"method": "POST", "path": "/accounts", "status": 201, "body": {"username": "ben", "password": "local-ben"}}, {"method": "POST", "path": "/links", "status": 201, "headers": {"Authorization": "Basic YWRhOmxvY2FsLWFkYQ=="}, "body": {"url": "https://example.test/a"}, "capture": {"code": "code"}}, {"method": "PATCH", "path": "/links/{code}", "status": 403, "headers": {"Authorization": "Basic YmVuOmxvY2FsLWJlbg=="}, "body": {"url": "https://example.test/b"}}, {"method": "GET", "path": "/{code}", "status": 302, "response_headers": {"Location": "https://example.test/a"}}]]}
+        ]
+      }
+    ]
+  }
+}
