@@ -53,8 +53,8 @@ DETERMINISTIC_GATES: tuple[Gate, ...] = (
     Gate("mypy", GateStage.COMMIT),
 )
 
-# Forge's own CI uses real namespaces for the evaluator integration tests.
-CI_LINUX_PACKAGES = ("bubblewrap",)
+# The Ubuntu test lane's opt-in support for the evaluator's real namespaces.
+BUBBLEWRAP_APT_PACKAGES = ("apparmor-profiles", "bubblewrap")
 
 
 def gates_for_stage(stage: GateStage) -> tuple[Gate, ...]:

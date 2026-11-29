@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 import yaml
 
-from forge.gates import CI_LINUX_PACKAGES, DETERMINISTIC_GATES, GateStage, gates_for_stage
+from forge.gates import BUBBLEWRAP_APT_PACKAGES, DETERMINISTIC_GATES, GateStage, gates_for_stage
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PUBLISHED = yaml.safe_load((REPO_ROOT / ".pre-commit-hooks.yaml").read_text(encoding="utf-8"))
@@ -85,7 +85,23 @@ def test_ci_calls_the_published_workflow_on_this_checkout() -> None:
     assert ci["permissions"] == {"contents": "read"}
     (job,) = ci["jobs"].values()
     assert job["uses"] == "./.github/workflows/gates.yml"
-    assert tuple(job["with"]["apt-packages"].split()) == CI_LINUX_PACKAGES
+    assert job["with"]["bubblewrap"] == "true"
+
+
+def test_ci_loads_the_bubblewrap_profile_only_for_opted_in_test_lanes() -> None:
+    workflow = load_workflow("gates.yml")
+    option = workflow["on"]["workflow_call"]["inputs"]["bubblewrap"]
+    assert option["type"] == "boolean"
+    assert option["default"] == "false"
+    steps = workflow["jobs"]["lane"]["steps"]
+    names = [step.get("name") for step in steps]
+    setup = steps[names.index("Prepare Bubblewrap")]
+    assert setup["if"] == "matrix.os == 'ubuntu-24.04' && inputs.bubblewrap"
+    assert names.index("Prepare Bubblewrap") < names.index("Commit stage")
+    packages = " ".join(BUBBLEWRAP_APT_PACKAGES)
+    assert f"apt-get install -y --no-install-recommends {packages}" in setup["run"]
+    assert "apparmor_parser --replace /usr/share/apparmor/extra-profiles/bwrap-userns-restrict" in setup["run"]
+    assert "Prepare Bubblewrap" not in [step.get("name") for step in workflow["jobs"]["coverage"]["steps"]]
 
 
 def steps_by_run(job: dict[str, Any]) -> dict[str, dict[str, Any]]:

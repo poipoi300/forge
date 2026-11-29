@@ -22,6 +22,10 @@ on:
         description: Space-separated apt packages for Linux lanes.
         type: string
         default: ""
+      bubblewrap:
+        description: Prepare Bubblewrap and load its AppArmor profile on Ubuntu 24.04 test lanes.
+        type: boolean
+        default: false
       brew-packages:
         description: Space-separated Homebrew formulae for macOS lanes.
         type: string
@@ -130,6 +134,12 @@ jobs:
         env:
           PACKAGES: ${{ inputs.apt-packages }}
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $PACKAGES
+      - name: Prepare Bubblewrap
+        if: matrix.os == 'ubuntu-24.04' && inputs.bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apparmor-profiles bubblewrap
+          sudo apparmor_parser --replace /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
       - name: Install Homebrew packages
         if: runner.os == 'macOS' && inputs.brew-packages != ''
         env:
