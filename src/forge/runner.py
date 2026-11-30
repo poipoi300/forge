@@ -21,6 +21,7 @@ from forge.config import ConfigError, ForgeConfig, HarnessConfig, PinnedSeed
 from forge.evaluator import Evaluation, Score, Verifiable, score_step
 from forge.prompts import ProjectPrompts, PromptStep, validate_project_name
 from forge.sandbox import PROMPT_PATH, TELEMETRY_PATH, SandboxResult, run_isolated, snapshot, verify_sandbox
+from forge.splits import Split
 from forge.telemetry import ExitReason, Usage, read_telemetry
 
 from .evaluation_probes import ENTRYPOINT
@@ -98,6 +99,10 @@ class RunResult:
     evaluation_revision: str | None = None
     judge_repeats: int = 1
     task_fingerprint: str | None = None
+    confirmation_id: str | None = None
+    split: Split | None = None
+    split_revision: str | None = None
+    decision_revision: str | None = None
 
     @property
     def score(self) -> float | None:
@@ -133,6 +138,12 @@ class RunResult:
             data["evaluation_revision"] = self.evaluation_revision
             data["judge_repeats"] = self.judge_repeats
             data["task_fingerprint"] = self.task_fingerprint
+        if self.confirmation_id is not None:
+            data["confirmation_id"] = self.confirmation_id
+            data["decision_revision"] = self.decision_revision
+        if self.split is not None:
+            data["split"] = self.split
+            data["split_revision"] = self.split_revision
         return data
 
 
@@ -192,6 +203,12 @@ def _checkout_seed(seed: PinnedSeed, workspace: Path) -> tuple[str, dict[str, st
     return head, env
 
 
+def verify_seed(seed: PinnedSeed) -> None:
+    """Preflight the same pinned checkout a confirmation will use."""
+    with TemporaryDirectory(prefix="forge-seed-") as directory:
+        _checkout_seed(seed, Path(directory))
+
+
 def _render_command(harness: HarnessConfig, prompt: str, prompt_path: str, telemetry_path: str) -> tuple[str, ...]:
     fields = {"prompt": prompt, "prompt_path": prompt_path, "telemetry_path": telemetry_path}
     return tuple(_PLACEHOLDER.sub(lambda match: fields[match[1]], part) for part in harness.command)
@@ -200,6 +217,7 @@ def _render_command(harness: HarnessConfig, prompt: str, prompt_path: str, telem
 @dataclass(frozen=True)
 class AgentEnvironment:
     variables: dict[str, str] = field(default_factory=dict)
+    frozen_executable: Path | None = None
 
 
 def _snapshot_prompt(step: PromptStep) -> PromptSnapshot:
@@ -231,7 +249,7 @@ def _run_evaluated_harness(
     timeout: float,
     environment: AgentEnvironment,
 ) -> tuple[SandboxResult, Usage, ExitReason | None]:
-    executable = shutil.which(command[0])
+    executable = environment.frozen_executable or shutil.which(command[0])
     if executable is None:
         raise ConfigError(f"harness executable not found: {command[0]}")
     with TemporaryDirectory(prefix="forge-agent-") as directory:
@@ -380,6 +398,10 @@ def run_project(
     evaluation: Evaluation | None = None,
     agent_environment: AgentEnvironment | None = None,
     judge_repeats: int = 1,
+    confirmation_id: str | None = None,
+    split: Split | None = None,
+    split_revision: str | None = None,
+    decision_revision: str | None = None,
 ) -> RunResult:
     """Run a trajectory in a fresh directory and record every planned step.
 
@@ -468,6 +490,10 @@ def run_project(
         evaluation_revision=evaluation.revision if evaluation is not None else None,
         judge_repeats=judge_repeats,
         task_fingerprint=task_fingerprint,
+        confirmation_id=confirmation_id,
+        split=split,
+        split_revision=split_revision,
+        decision_revision=decision_revision,
     )
     _write_manifest(run.manifest_path, run.manifest())
     return run

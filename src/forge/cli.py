@@ -14,18 +14,29 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
-from dataclasses import asdict
+from collections.abc import Mapping
+from dataclasses import asdict, replace
 from pathlib import Path
-from tempfile import mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 
 from forge.comparison_inputs import load_plan, load_run
-from forge.config import ConfigError, load_config
+from forge.config import CONFIG_FILENAME, ConfigError, ForgeConfig, HarnessConfig, PinnedSeed, load_config
+from forge.confirmation import (
+    Confirmation,
+    check_corpus_exposure,
+    finish_confirmation,
+    record_run_exposure,
+    reserve_holdout,
+)
 from forge.doctor import check_requirements, format_report, terminal_text
-from forge.evaluator import load_evaluation
+from forge.evaluator import Evaluation, load_evaluation
 from forge.prompts import ProjectPrompts, PromptError, PromptStep, discover_projects, validate_project_name
 from forge.requirements import load_project_requirements
-from forge.runner import AgentEnvironment, RunResult, run_project
+from forge.runner import AgentEnvironment, RunResult, run_project, verify_seed
+from forge.sandbox import require_private, verify_sandbox
+from forge.splits import Split, Splits, Task, check_assignments, development_task, load_splits, related_test_groups
 
 
 def _repo_root() -> Path:
@@ -46,13 +57,199 @@ def _report(run: RunResult) -> None:
         print(f"  trajectory score: {run.score:.3f}")
 
 
-def _custom_project(prompt_text: str, name: str, scratch_dir: Path) -> ProjectPrompts:
+def _custom_project(prompt_text: str, name: str, config: ForgeConfig, catalog: tuple[Task, ...]) -> ProjectPrompts:
     """Wrap an ad-hoc prompt as a single-step project, persisting the text."""
     validate_project_name(name)
+    scratch_dir = config.workspace_root / "_custom-prompts"
     scratch_dir.mkdir(parents=True, exist_ok=True)
     prompt_path = Path(mkdtemp(prefix="prompt-", dir=scratch_dir)) / "prompt.md"
-    prompt_path.write_text(prompt_text + "\n", encoding="utf-8")
-    return ProjectPrompts(project=name, steps=(PromptStep(0, "initial", prompt_path),))
+    text = prompt_text + "\n"
+    project = ProjectPrompts(project=name, steps=(PromptStep(0, "initial", prompt_path, text),))
+    try:
+        task = development_task(project, config.seeds.get(name))
+        combined = (*catalog, task)
+        check_assignments(combined)
+        record_run_exposure(config.workspace_root, (task,), combined)
+        prompt_path.write_text(text, encoding="utf-8")
+    except (ConfigError, OSError):
+        shutil.rmtree(prompt_path.parent)
+        raise
+    return project
+
+
+def _corpus(root: Path, split_file: Path | None, extra_prompts: Path | None, seeds: Mapping[str, PinnedSeed]) -> Splits:
+    registered = root / "evaluation" / "splits.toml"
+    public_projects = discover_projects(root / "prompts")
+    extra_projects = discover_projects(extra_prompts) if extra_prompts is not None else {}
+    overlaps = sorted(public_projects.keys() & extra_projects.keys())
+    if overlaps:
+        raise ConfigError(f"extra prompts reuse registered project names: {', '.join(overlaps)}")
+    path = split_file or registered
+    splits = load_splits(path, public_projects | extra_projects, seeds)
+    if path.resolve() != registered.resolve() and registered.is_file():
+        baseline = load_splits(registered, public_projects, seeds)
+        for name, task in baseline.tasks.items():
+            proposed = splits.tasks[name]
+            if replace(proposed, history=task.history) != task or not set(task.history).issubset(proposed.history):
+                raise ConfigError(f"alternate split file changes the registered assignment for {name}")
+    return splits
+
+
+def _run_selected(
+    config: ForgeConfig,
+    selected: list[ProjectPrompts],
+    args: argparse.Namespace,
+    evaluation: Evaluation | None,
+    agent_environment: AgentEnvironment | None,
+    *,
+    harness_name: str | None,
+    splits: Splits | None = None,
+    confirmation: Confirmation | None = None,
+) -> tuple[int, list[str]]:
+    any_failed = False
+    run_ids = []
+    for project_prompts in selected:
+        custom = args.command == "run" and args.prompt
+        split: Split | None = None
+        revision = None
+        if custom:
+            split = "development"
+        elif splits is not None:
+            split = splits.tasks[project_prompts.project].split
+            revision = splits.revision
+        for _ in range(args.repeat):
+            try:
+                result = run_project(
+                    config,
+                    project_prompts,
+                    harness_name,
+                    args.through_step,
+                    evaluation=evaluation,
+                    agent_environment=agent_environment,
+                    judge_repeats=1 if args.judge_repeats is None else args.judge_repeats,
+                    confirmation_id=confirmation.id if confirmation is not None else None,
+                    decision_revision=confirmation.decision_revision if confirmation is not None else None,
+                    split=split,
+                    split_revision=revision,
+                )
+            except (ConfigError, PromptError, OSError) as e:
+                print(f"error: {project_prompts.project}: {e}", file=sys.stderr)
+                any_failed = True
+                break
+            _report(result)
+            run_ids.append(result.run_id)
+            any_failed = any_failed or result.exit_reason != "ok"
+    return (1 if any_failed else 0), run_ids
+
+
+def _require_private_test_inputs(splits: Splits, workspace_root: Path) -> None:
+    require_private(splits.source, workspace_root, label="split file")
+    for task in splits.test_tasks():
+        if task.seed is not None:
+            require_private(task.seed.repository, workspace_root, label="test seed repository")
+        for step in task.project.steps:
+            require_private(step.path, workspace_root, label="test prompt")
+
+
+def _freeze_harness(root: Path, harness: HarnessConfig, path: Path) -> Path:
+    program = harness.command[0]
+    executable = shutil.which(str(root / program) if "/" in program else program)
+    if executable is None:
+        raise ConfigError(f"harness executable not found: {program}")
+    shutil.copyfile(executable, path)
+    path.chmod(0o500)
+    return path
+
+
+def _check_paired_plan(
+    rule: Path,
+    baseline: HarnessConfig,
+    candidate: HarnessConfig,
+    revision: str,
+    tasks: tuple[Task, ...],
+    repeat: int,
+    judge_repeats: int,
+) -> None:
+    plan = load_plan(rule, pilot=False)
+    families = {name: family for family, names in plan.families.items() for name in names}
+    fields = {
+        "baseline": (plan.baseline, baseline.name),
+        "candidate": (plan.candidate, candidate.name),
+        "evaluation_revision": (plan.evaluation_revision, revision),
+        "through_step": (plan.through_step, None),
+        "runs_per_project": (plan.runs_per_project, repeat),
+        "judge_repeats": (plan.judge_repeats, judge_repeats),
+        "projects": (set(families), {task.name for task in tasks}),
+    }
+    mismatches = [name for name, (planned, actual) in fields.items() if planned != actual]
+    if mismatches:
+        raise ConfigError(f"paired plan differs from confirmation: {', '.join(mismatches)}")
+    for group in related_test_groups(tasks):
+        if len({families[name] for name in group}) > 1:
+            raise ConfigError(f"paired plan splits the related test group: {', '.join(group)}")
+
+
+def _confirm(root: Path, args: argparse.Namespace) -> int:
+    config = load_config(root)
+    splits = _corpus(root, args.splits, args.prompts, config.seeds)
+    selected = splits.test_tasks(args.projects)
+    if not selected:
+        raise ConfigError("a confirmation needs at least one test project")
+    _require_private_test_inputs(splits, config.workspace_root)
+    require_private(args.decision_rule, config.workspace_root, label="decision rule")
+    require_private(args.evaluation, config.workspace_root)
+    variables = {name: os.environ[name] for name in args.agent_env}
+    harness = config.harness(args.harness)
+    control = config.harness(args.baseline) if args.baseline is not None else None
+    if control == harness:
+        raise ConfigError("baseline and candidate must name distinct harnesses")
+    verify_sandbox(config.workspace_root)
+    for task in selected:
+        if task.seed is not None:
+            verify_seed(task.seed)
+    with TemporaryDirectory(prefix="forge-confirmation-") as directory:
+        scratch = Path(directory)
+        frozen = _freeze_harness(root, harness, scratch / "candidate")
+        baseline = (control, _freeze_harness(root, control, scratch / "baseline")) if control is not None else None
+        bundle = scratch / "bundle.json"
+        shutil.copyfile(args.evaluation, bundle)
+        evaluation = load_evaluation(bundle, config.workspace_root)
+        rule = scratch / "decision"
+        shutil.copyfile(args.decision_rule, rule)
+        if control is not None:
+            _check_paired_plan(rule, control, harness, evaluation.revision, selected, args.repeat, args.judge_repeats)
+        confirmation = reserve_holdout(
+            config,
+            splits,
+            evaluation,
+            harness,
+            frozen,
+            rule,
+            variables,
+            args.repeat,
+            projects=args.projects,
+            baseline=baseline,
+            judge_repeats=args.judge_repeats,
+        )
+        print(f"confirmation {confirmation.id}: holdout retired", flush=True)
+        arms = ((harness, frozen),) if baseline is None else (baseline, (harness, frozen))
+        exit_code = 0
+        run_ids = []
+        for arm, executable in arms:
+            status, arm_runs = _run_selected(
+                config,
+                [task.project for task in selected],
+                args,
+                evaluation,
+                AgentEnvironment(variables, executable),
+                harness_name=arm.name,
+                splits=splits,
+                confirmation=confirmation,
+            )
+            exit_code = max(exit_code, status)
+            run_ids.extend(arm_runs)
+        finish_confirmation(config.workspace_root, confirmation.id, exit_code, run_ids)
+        return exit_code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -86,6 +283,23 @@ def main(argv: list[str] | None = None) -> int:
         "--agent-env", action="append", default=[], metavar="NAME", help="pass one host variable to the evaluated agent"
     )
 
+    check = sub.add_parser("check-splits", help="validate corpus assignments and check for leakage")
+    confirm = sub.add_parser("confirm", help="evaluate a frozen candidate on fresh test trajectories")
+    for command in (run, check, confirm):
+        command.add_argument("--splits", type=Path, help="split file (default: evaluation/splits.toml)")
+        command.add_argument("--prompts", type=Path, help="trusted directory of additional, private prompts")
+    confirm.add_argument("projects", nargs="*", help="test projects to confirm (default: every test project)")
+    confirm.add_argument("--evaluation", type=Path, required=True, help="private evaluator bundle")
+    confirm.add_argument(
+        "--decision-rule", type=Path, required=True, help="file containing the prespecified decision rule"
+    )
+    confirm.add_argument("--harness", help="harness from forge.toml (default: [runner] default_harness)")
+    confirm.add_argument("--baseline", help="run a baseline harness on the same test projects")
+    confirm.add_argument("--judge-repeats", type=int, default=1, help="independent ratings per judgment step")
+    confirm.add_argument("--repeat", type=int, default=1, help="predeclared repeats per test project (default: 1)")
+    confirm.add_argument("--agent-env", action="append", default=[], metavar="NAME", help="pass one host variable")
+    confirm.set_defaults(through_step=None)
+
     args = parser.parse_args(argv)
     if args.command == "compare":
         try:
@@ -114,9 +328,32 @@ def main(argv: list[str] | None = None) -> int:
             report = check_requirements(requirements, probe_versions=manifest is None or args.trust_manifest)
             print(json.dumps(asdict(report)) if args.json else format_report(report))
             return 0 if report.ok else 1
+        if args.command == "check-splits":
+            config = load_config(root) if (root / CONFIG_FILENAME).is_file() else None
+            workspace = config.workspace_root if config is not None else root / "runs"
+            splits = _corpus(root, args.splits, args.prompts, config.seeds if config is not None else {})
+            used = check_corpus_exposure(workspace, splits)
+            print(f"Checked {len(splits.tasks)} split assignments")
+            if used:
+                print(f"Used test projects: {', '.join(used)}")
+            return 0
+        if args.command == "confirm":
+            if args.repeat < 1:
+                confirm.error("--repeat must be a positive integer")
+            if args.judge_repeats < 1:
+                confirm.error("--judge-repeats must be a positive integer")
+            return _confirm(root, args)
         config = load_config(root)
         projects = discover_projects(root / "prompts")
-    except (ConfigError, PromptError) as e:
+        splits = None
+        test_projects: set[str] = set()
+        if args.command == "run" and (
+            args.splits is not None or args.prompts is not None or (root / "evaluation" / "splits.toml").is_file()
+        ):
+            splits = _corpus(root, args.splits, args.prompts, config.seeds)
+            projects = {name: task.project for name, task in splits.tasks.items()}
+            test_projects = {task.name for task in splits.test_tasks()}
+    except (ConfigError, PromptError, OSError, ValueError, KeyError) as e:
         print(f"error: {terminal_text(str(e))}", file=sys.stderr)
         return 2
 
@@ -141,6 +378,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {terminal_text(str(e))}", file=sys.stderr)
         return 2
     agent_environment = AgentEnvironment(variables) if evaluation is not None else None
+    catalog = tuple(splits.tasks.values()) if splits is not None else ()
 
     if args.prompt:
         if args.projects or args.all:
@@ -149,43 +387,52 @@ def main(argv: list[str] | None = None) -> int:
         if not args.name:
             print("error: --prompt requires --name", file=sys.stderr)
             return 2
+        if args.name in test_projects:
+            print(f"error: test projects require `forge confirm`: {args.name}", file=sys.stderr)
+            return 2
+
         try:
-            selected = [_custom_project(args.prompt, args.name, config.workspace_root / "_custom-prompts")]
-        except (PromptError, OSError) as e:
-            print(f"error: {e}", file=sys.stderr)
+            if splits is not None and test_projects:
+                if evaluation is None:
+                    raise ConfigError("use --evaluation to isolate runs when the split file includes test projects")
+                _require_private_test_inputs(splits, config.workspace_root)
+            selected = [_custom_project(args.prompt, args.name, config, catalog)]
+        except (ConfigError, PromptError, OSError) as e:
+            print(f"error: {terminal_text(str(e))}", file=sys.stderr)
             return 2
     elif args.all:
-        selected = [projects[name] for name in sorted(projects)]
+        selected = [projects[name] for name in sorted(projects.keys() - test_projects)]
     elif args.projects:
         unknown = sorted(set(args.projects) - set(projects))
         if unknown:
             print(f"error: unknown projects: {', '.join(unknown)} (see `forge list`)", file=sys.stderr)
+            return 2
+        held_out = sorted(test_projects.intersection(args.projects))
+        if held_out:
+            print(f"error: test projects require `forge confirm`: {', '.join(held_out)}", file=sys.stderr)
             return 2
         selected = [projects[name] for name in args.projects]
     else:
         print("error: give project names, --all, or --prompt", file=sys.stderr)
         return 2
 
-    any_failed = False
-    for project_prompts in selected:
-        for _ in range(args.repeat):
-            try:
-                result = run_project(
-                    config,
-                    project_prompts,
-                    args.harness,
-                    args.through_step,
-                    evaluation=evaluation,
-                    agent_environment=agent_environment,
-                    judge_repeats=1 if args.judge_repeats is None else args.judge_repeats,
-                )
-            except (ConfigError, PromptError, OSError) as e:
-                print(f"error: {project_prompts.project}: {e}", file=sys.stderr)
-                any_failed = True
-                break
-            _report(result)
-            any_failed = any_failed or result.exit_reason != "ok"
-    return 1 if any_failed else 0
+    if not selected:
+        print("error: no development or validation projects selected", file=sys.stderr)
+        return 2
+    try:
+        if splits is not None and not args.prompt:
+            if test_projects:
+                if evaluation is None:
+                    raise ConfigError("use --evaluation to isolate runs when the split file includes test projects")
+                _require_private_test_inputs(splits, config.workspace_root)
+            record_run_exposure(config.workspace_root, (splits.tasks[project.project] for project in selected), catalog)
+    except (ConfigError, OSError) as e:
+        print(f"error: {terminal_text(str(e))}", file=sys.stderr)
+        return 2
+    exit_code, _ = _run_selected(
+        config, selected, args, evaluation, agent_environment, harness_name=args.harness, splits=splits
+    )
+    return exit_code
 
 
 if __name__ == "__main__":

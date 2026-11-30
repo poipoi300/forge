@@ -37,9 +37,10 @@ class PromptStep:
     index: int
     name: str
     path: Path
+    frozen_text: str | None = None
 
     def text(self) -> str:
-        return self.path.read_text(encoding="utf-8")
+        return self.path.read_text(encoding="utf-8") if self.frozen_text is None else self.frozen_text
 
 
 @dataclass(frozen=True)

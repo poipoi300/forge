@@ -22,13 +22,17 @@ def _group(
     projects = {project for names in plan.families.values() for project in names}
     arms = (plan.baseline, plan.candidate)
     ids: set[str] = set()
+    confirmations: set[str | None] = set()
     for run in runs:
         if run.run_id in ids:
             raise ConfigError(f"duplicate run ID: {run.run_id}")
         if run.harness not in arms or run.project not in projects:
             raise ConfigError(f"{run.run_id}: run harness or project is outside the plan")
         ids.add(run.run_id)
+        confirmations.add(run.confirmation_id)
         cells[run.harness, run.project].append(run)
+    if len(confirmations) > 1:
+        raise ConfigError("paired held-out runs must all come from one confirmation")
 
     used: dict[str, FamilyRuns] = {}
     unused: list[str] = []

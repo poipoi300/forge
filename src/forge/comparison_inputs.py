@@ -54,6 +54,7 @@ class ScoredRun:
     judge_variance: float | None
     evaluation_errors: int
     task_fingerprint: str | None
+    confirmation_id: str | None = None
 
 
 def _object(value: object, field: str) -> dict[str, object]:
@@ -207,6 +208,11 @@ def load_run(path: Path, plan: ComparisonPlan) -> ScoredRun:
             raise ConfigError("unsupported run schema version")
         if raw["evaluation_revision"] != plan.evaluation_revision:
             raise ConfigError("run uses a different evaluation revision")
+        confirmation_id = raw.get("confirmation_id")
+        if confirmation_id is not None:
+            confirmation_id = _text(confirmation_id, "confirmation_id")
+            if raw.get("decision_revision") != plan.sha256:
+                raise ConfigError("plan differs from the frozen confirmation decision rule")
         cap = raw["through_step"]
         if cap is not None:
             cap = _integer(cap, "through_step", 0)
@@ -277,6 +283,7 @@ def load_run(path: Path, plan: ComparisonPlan) -> ScoredRun:
             within_run,
             evaluation_errors,
             fingerprint,
+            confirmation_id,
         )
     except (ConfigError, OSError, ValueError, KeyError, RecursionError, OverflowError) as e:
         raise ConfigError(f"{path}: invalid scored run: {e}") from e

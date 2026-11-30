@@ -1,0 +1,75 @@
+# Public prompt trajectories used for development. Private held-outs extend this catalog.
+
+schema_version = 1
+
+[projects.card-battler]
+split = "development"
+family = "card-battler"
+trajectory = "card-battler"
+history = []
+
+[projects.expense-splitter]
+split = "development"
+family = "expense-splitter"
+trajectory = "expense-splitter"
+history = []
+
+[projects.feature-flags]
+split = "development"
+family = "feature-flags"
+trajectory = "feature-flags"
+history = []
+
+[projects.habit-tracker]
+split = "development"
+family = "habit-tracker"
+trajectory = "habit-tracker"
+history = []
+
+[projects.inventory-pos]
+split = "development"
+family = "inventory-pos"
+trajectory = "inventory-pos"
+history = []
+
+[projects.job-queue]
+split = "development"
+family = "job-queue"
+trajectory = "job-queue"
+history = []
+
+[projects.kanban-collab]
+split = "development"
+family = "kanban-collab"
+trajectory = "kanban-collab"
+history = []
+
+[projects.markdown-notes]
+split = "development"
+family = "markdown-notes"
+trajectory = "markdown-notes"
+history = []
+
+[projects.recipe-manager]
+split = "development"
+family = "recipe-manager"
+trajectory = "recipe-manager"
+history = []
+
+[projects.sensor-dashboard]
+split = "development"
+family = "sensor-dashboard"
+trajectory = "sensor-dashboard"
+history = []
+
+[projects.static-site-gen]
+split = "development"
+family = "static-site-gen"
+trajectory = "static-site-gen"
+history = []
+
+[projects.url-shortener]
+split = "development"
+family = "url-shortener"
+trajectory = "url-shortener"
+history = []

@@ -34,12 +34,12 @@ class SandboxResult:
     verified: bool = False
 
 
-def require_private(path: Path, workspace_root: Path) -> None:
+def require_private(path: Path, workspace_root: Path, *, label: str = "evaluation bundle") -> None:
     """Reject evaluator inputs reachable from an evaluated process."""
     path = path.resolve()
     mounts = (workspace_root.resolve(), *(mount.resolve() for mount in SYSTEM_MOUNTS))
     if any(path.is_relative_to(mount) for mount in mounts):
-        raise ConfigError("the evaluation bundle must be outside the run directory and sandbox system mounts")
+        raise ConfigError(f"the {label} must be outside the run directory and sandbox system mounts")
 
 
 def _ignore_non_files(directory: str, names: list[str]) -> set[str]:

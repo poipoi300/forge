@@ -312,7 +312,12 @@ at `target_effect`, given the pilot spread and the same repeat budget.
 
 Before collecting confirmation runs, copy the pilot's positive `paired_sd`
 into a plan with fresh, comparable families. Freeze the candidate, decision
-rule, and budget, and use each held-out batch once. Confirmation requires
+rule, and budget, and use each held-out batch once. Use
+`forge confirm --baseline CONTROL --harness CANDIDATE --decision-rule confirmation.json`
+with the private split, prompts, evaluator bundle, and planned repeat counts.
+Both arms run under the same holdout reservation. Forge ties their run
+manifests to the plan file, so use that same file when comparing them.
+Confirmation requires
 exactly the planned run count for each project and arm. Forge checks the
 task fingerprint across runs of each project. It covers all planned prompt
 text, the seed commit, and the step timeout. Projects without a task
@@ -343,6 +348,82 @@ contribute zero to trajectory quality. Task cost is null if any attempted
 task lacks dollar telemetry. Evaluator judge calls are outside harness
 telemetry.
 
+### Check splits and confirm on fresh test material
+
+[The versioned split file](evaluation/splits.toml) assigns the public
+trajectories to development. Extend it in a private repository with entries
+for the validation and test prompts. Keep each project's initial prompt and
+follow-ups together. Give variants of the same project a shared `family`,
+reruns or variants of a sequence a shared `trajectory`, and tasks from related
+repositories, issue chains, or seed histories shared `history` labels. Forge
+also groups pins from the same seed repository or with the same commit ID.
+
+Each held-out entry also needs a screening record. Search for accessible
+implementations, issue resolutions, patches, and answer keys before admitting
+an item. Record the sources searched and the outcome in `screening`, and set
+`accessible_solution = false` only when the screen found none. Prefer newly
+authored private tasks for test. Keep development and validation material in
+their original splits.
+
+```toml
+[projects.new-private-task]
+split = "test"
+family = "new-project-family"
+trajectory = "new-private-task"
+history = []
+accessible_solution = false
+screening = "New private prompt and fixture. Searched public issue and code indexes for the task and its solution."
+```
+
+Place the private prompt files in a separate directory, using the same naming
+convention as `prompts/`. The private split file must also include the
+registered assignments from the public catalog. Forge checks every prompt
+step and full trajectory across split boundaries. It flags at least 85%
+ordered token similarity or substantial reuse of four-word passages after
+normalizing Unicode, case, and punctuation. Family, trajectory, and history
+labels stay within a split. Private manifests can add history labels to
+registered prompts. Screening and identification of related histories are
+curator responsibilities.
+
+```sh
+uv run --locked forge check-splits --splits /private/splits.toml --prompts /private/prompts
+uv run --locked forge run validation-task --splits /private/splits.toml --prompts /private/prompts \
+  --evaluation /private/validation-bundle.json
+uv run --locked forge confirm new-private-task --splits /private/splits.toml --prompts /private/prompts \
+  --evaluation /private/bundle.json --decision-rule /private/decision.txt --harness pinned-candidate
+```
+
+Regular runs can select development and validation projects. `run --all`
+skips test projects, which are reserved for `confirm`. When the catalog
+includes test projects, regular runs require `--evaluation` for isolation.
+Ad hoc `run --prompt` material is recorded as development.
+Keep test prompts, split files, decision rules, and bundles outside workspace
+directories, seed snapshots, and sandbox system mounts. Use a separate
+worker or account for any unisolated work that should never see those files.
+
+Use a pinned offline executable or wrapper and pin any dependencies and
+model artifacts it or the judge uses. Put the acceptance criterion in the
+decision file before running the test. `confirm` records the configured
+harness and a hash of its executable,
+the decision text, prompt hashes, seed commits, bundle and split revisions,
+and the repeat count before opening any test trajectory. Run manifests carry
+their split and split-file revision, plus the confirmation ID for tests.
+The ledger records an exit code and the available run IDs when the
+confirmation returns. An interrupted confirmation has its frozen plan but
+no completion record. Apply the recorded rule to the results.
+
+The confirmation retires its selected test tasks in one transaction, including
+if the run fails or is interrupted. Set `--repeat` before starting if the same
+confirmation calls for multiple runs per task. Keep retired tasks in the
+catalog. `check-splits` lists them, and the next `confirm` must name fresh test
+projects with distinct groups and prompts. Select all projects in each
+related group together. Omitting project names selects every test project.
+The ledger also keeps material run in development and
+validation in its original split. Keep one durable, private ledger for the
+corpus and all its confirmations.
+Forge uses `${XDG_STATE_HOME:-$HOME/.local/state}/forge/confirmations.sqlite3`
+across worktrees. Preserve it when moving the confirmation worker.
+
 ## Start a task from a pinned commit
 
 Add a seed for the project in `forge.toml`. For a project with a prompt at
@@ -355,7 +436,8 @@ repository = "fixtures/my-task"
 commit = "0123456789abcdef0123456789abcdef01234567"
 ```
 
-Run `uv run forge run my-task`. Relative fixture paths are relative to
+Register the prompt in `evaluation/splits.toml` and run
+`uv run forge run my-task`. Relative fixture paths are relative to
 `forge.toml`. The initial workspace checks out the pinned commit with a detached
 HEAD and contains its Git ancestry. The initial manifest at
 `runs/my-task/<run_id>/meta/step-00-initial.json` records the Git SHA in

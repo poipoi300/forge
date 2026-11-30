@@ -12,6 +12,7 @@ from forge import cli
 @pytest.fixture
 def runner_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(cli, "_repo_root", lambda: tmp_path)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     command = [
         sys.executable,
         "-c",
