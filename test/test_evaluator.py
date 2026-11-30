@@ -335,7 +335,50 @@ def test_judge_receives_only_artifacts_and_criteria(repo: Path, linux_sandbox: N
     _harness(repo, "from pathlib import Path; Path('Guide.md').write_text('Run with this command.')")
     run = _run(repo, bundle, "--through-step", "0")
     assert run["steps"][0]["evaluation"]["score"] == 0.5
+    assert run["steps"][0]["evaluation"]["judge_scores"] == [0.5]
     assert run["score"] == 0.25
+
+
+def test_repeated_blinded_ratings_score_one_unchanged_artifact(repo: Path, linux_sandbox: None) -> None:
+    counter = repo / "ratings"
+    counter.write_text("0")
+    judge = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "counter = Path(sys.argv[1])\n"
+        "rating = int(counter.read_text())\n"
+        "counter.write_text(str(rating + 1))\n"
+        "assert not list(Path.cwd().iterdir())\n"
+        "assert json.load(sys.stdin)['artifacts'] == {'Guide.md': 'Guide'}\n"
+        "print(json.dumps([rating > 0]))\n"
+    )
+    bundle = _bundle(
+        repo,
+        [{"rubric": ["Works"], "artifacts": ["Guide.md"]}] * 2,
+        judge=[sys.executable, "-c", judge, str(counter)],
+    )
+    _harness(repo, "from pathlib import Path; Path('Guide.md').write_text('Guide')")
+    run = _run(repo, bundle, "--through-step", "0", "--judge-repeats", "2")
+    assert run["judge_repeats"] == 2
+    assert run["attempted_steps"] == 1
+    assert run["score"] == 0.25
+    assert run["steps"][0]["evaluation"] == {
+        "status": "scored",
+        "passed": 1,
+        "total": 2,
+        "score": 0.5,
+        "judge_scores": [0, 1],
+    }
+
+
+def test_task_fingerprint_tracks_planned_prompts_even_when_capped(repo: Path, linux_sandbox: None) -> None:
+    bundle = _bundle(repo, [_verifiable([(1, 1)])] * 2)
+    _candidate(repo, "print(1)")
+    initial = _run(repo, bundle, "--through-step", "0")["task_fingerprint"]
+    assert len(initial) == 64
+    assert _run(repo, bundle, "--through-step", "0")["task_fingerprint"] == initial
+    (repo / "prompts" / "app_follow-up_1.md").write_text("Change the scope.\n")
+    assert _run(repo, bundle, "--through-step", "0")["task_fingerprint"] != initial
 
 
 @pytest.mark.parametrize("verdict", ["[1]", "[true, false]", "not json"])
@@ -480,7 +523,7 @@ def test_scoring_worker_enforces_the_rubric_contract(
     assert evaluator.main() == status
     output = capsys.readouterr()
     if status == 0:
-        assert Score(**json.loads(output.out)) == Score("scored", 1, 2)
+        assert json.loads(output.out) == {"status": "scored", "passed": 1, "total": 2, "judge_passes": [1]}
     else:
         assert "judge" in output.err
 

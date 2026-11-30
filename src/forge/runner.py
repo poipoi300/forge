@@ -10,6 +10,7 @@ import subprocess
 import time
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from statistics import mean
 from tempfile import TemporaryDirectory
@@ -29,6 +30,7 @@ _SKIP_COPY = {".git", "node_modules", ".venv", "target", "__pycache__"}
 _PLACEHOLDER = re.compile(r"\{(prompt|prompt_path|telemetry_path)\}")
 
 type SkipReason = Literal["prior_step_failed", "through_step"]
+type PromptSnapshot = str | OSError | ValueError
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,8 @@ class RunResult:
     steps: tuple[StepResult, ...]
     manifest_path: Path
     evaluation_revision: str | None = None
+    judge_repeats: int = 1
+    task_fingerprint: str | None = None
 
     @property
     def score(self) -> float | None:
@@ -127,6 +131,8 @@ class RunResult:
         if self.score is not None:
             data["score"] = self.score
             data["evaluation_revision"] = self.evaluation_revision
+            data["judge_repeats"] = self.judge_repeats
+            data["task_fingerprint"] = self.task_fingerprint
         return data
 
 
@@ -196,6 +202,27 @@ class AgentEnvironment:
     variables: dict[str, str] = field(default_factory=dict)
 
 
+def _snapshot_prompt(step: PromptStep) -> PromptSnapshot:
+    try:
+        prompt: str = step.text()
+        return prompt
+    except (OSError, ValueError) as e:
+        # Keep the read error with its step so the trajectory still records the failure.
+        return e
+
+
+def _task_fingerprint(config: ForgeConfig, project: ProjectPrompts, prompts: tuple[PromptSnapshot, ...]) -> str | None:
+    if any(not isinstance(prompt, str) for prompt in prompts):
+        return None
+    seed = config.seeds.get(project.project)
+    task = {
+        "seed_commit": seed.commit if seed is not None else None,
+        "step_timeout_s": config.step_timeout_s,
+        "prompts": [(step.index, step.name, prompt) for step, prompt in zip(project.steps, prompts, strict=True)],
+    }
+    return sha256(json.dumps(task, sort_keys=True).encode()).hexdigest()
+
+
 def _run_evaluated_harness(
     harness: HarnessConfig,
     command: tuple[str, ...],
@@ -238,6 +265,7 @@ def _run_step(
     meta_dir: Path,
     agent_environment: AgentEnvironment | None,
     interface: str | None,
+    frozen_prompt: PromptSnapshot | None,
 ) -> StepResult:
     """Attempt a step and persist subprocess logs even on failure."""
     name = workspace.name
@@ -261,7 +289,9 @@ def _run_step(
             _seed_workspace(previous, workspace)
         if step.index == 0 and (seed := config.seeds.get(result.project)) is not None:
             starting_head, env = _checkout_seed(seed, workspace)
-        prompt = step.text()
+        if isinstance(frozen_prompt, OSError | ValueError):
+            raise frozen_prompt
+        prompt = step.text() if frozen_prompt is None else frozen_prompt
         if agent_environment is None:
             command = _render_command(harness, prompt, str(step.path.resolve()), str(telemetry_path))
             completed = subprocess.run(
@@ -349,6 +379,7 @@ def run_project(
     *,
     evaluation: Evaluation | None = None,
     agent_environment: AgentEnvironment | None = None,
+    judge_repeats: int = 1,
 ) -> RunResult:
     """Run a trajectory in a fresh directory and record every planned step.
 
@@ -357,11 +388,17 @@ def run_project(
     """
     project = project_prompts.project
     validate_project_name(project)
+    if judge_repeats < 1 or (judge_repeats != 1 and evaluation is None):
+        raise ConfigError("judge_repeats must be positive and requires an evaluation to exceed one")
     harness = config.harness(harness_name)
     plans = evaluation.plans(project_prompts) if evaluation is not None else ()
+    prompts: tuple[PromptSnapshot, ...] = ()
+    task_fingerprint = None
     if evaluation is not None:
         verify_sandbox(config.workspace_root)
         agent_environment = agent_environment or AgentEnvironment()
+        prompts = tuple(_snapshot_prompt(step) for step in project_prompts.steps)
+        task_fingerprint = _task_fingerprint(config, project_prompts, prompts)
     started = datetime.now(tz=UTC)
     clock_start = time.monotonic()
     run_id = str(uuid4())
@@ -385,14 +422,23 @@ def run_project(
         else:
             interface = plan.interface if isinstance(plan, Verifiable) else None
             result = _run_step(
-                config, harness, step, result, workspace, previous, meta_dir, agent_environment, interface
+                config,
+                harness,
+                step,
+                result,
+                workspace,
+                previous,
+                meta_dir,
+                agent_environment,
+                interface,
+                prompts[position] if evaluation is not None else None,
             )
             if plan is not None and evaluation is not None and result.evaluation is None:
                 if not result.ok:
                     result = replace(result, evaluation=Score("failed", total=points))
                 else:
                     try:
-                        score = score_step(workspace, evaluation, project, position)
+                        score = score_step(workspace, evaluation, project, position, judge_repeats)
                     except (ConfigError, OSError, ValueError) as e:
                         (meta_dir / f"{workspace.name}.evaluation.stderr.txt").write_text(str(e), encoding="utf-8")
                         result = replace(result, exit_reason="harness_error", evaluation=Score("error", total=points))
@@ -420,6 +466,8 @@ def run_project(
         steps=tuple(results),
         manifest_path=meta_dir / "run.json",
         evaluation_revision=evaluation.revision if evaluation is not None else None,
+        judge_repeats=judge_repeats,
+        task_fingerprint=task_fingerprint,
     )
     _write_manifest(run.manifest_path, run.manifest())
     return run

@@ -264,6 +264,85 @@ across 24 of the 48 existing prompt steps. Use its interfaces as examples and
 choose private cases for actual comparisons. The run manifest records the
 trajectory score, bundle SHA-256, and each step's status and point counts.
 
+### Compare two harnesses
+
+Use `forge compare` to estimate the quality difference and plan an
+independent confirmation. Keep verifiable and judgment workloads in
+separately named split plans if they need separate family targets. Use the
+same evaluation bundle, step cap, and run budget in both arms. Published
+installs need the `comparison` extra.
+
+Write a JSON plan, using the bundle SHA-256 from the run manifests. Each
+family contains all the project variants that share its underlying task.
+
+```json
+{
+  "split": "validation-verifiable",
+  "baseline": "control",
+  "candidate": "treatment",
+  "evaluation_revision": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "through_step": null,
+  "target_effect": 0.10,
+  "minimum_effect": 0.02,
+  "alpha": 0.05,
+  "power": 0.80,
+  "runs_per_project": 2,
+  "judge_repeats": 1,
+  "families": {
+    "ledger": ["ledger", "ledger-followup-variant"],
+    "queue": ["queue"]
+  }
+}
+```
+
+```sh
+uv run --locked forge compare pilot.json pilot-runs/*/*/meta/run.json --pilot
+uv run --locked forge compare confirmation.json confirmation-runs/*/*/meta/run.json
+```
+
+The pilot averages repeats within each project, projects within each family,
+and paired differences across families. It uses the earliest planned runs per
+arm and project, ordered by start time and run ID, and lists surplus pilot
+runs separately. It produces no winner. The report's `sizing` gives
+`paired_sd` and `families_required` for the named split. A zero-spread pilot
+leaves sizing unknown. The calculation searches up to one million families
+using the paired t model, which assumes independent, approximately normal
+family differences. Power is the probability of declaring the correct arm
+at `target_effect`, given the pilot spread and the same repeat budget.
+
+Before collecting confirmation runs, copy the pilot's positive `paired_sd`
+into a plan with fresh, comparable families. Freeze the candidate, decision
+rule, and budget, and use each held-out batch once. Confirmation requires
+exactly the planned run count for each project and arm. Forge checks the
+task fingerprint across runs of each project. It covers all planned prompt
+text, the seed commit, and the step timeout. Projects without a task
+fingerprint appear in `unverified_projects` and yield descriptive results.
+
+The report includes the plan SHA-256 and run IDs. It names a winner when the
+two-sided (1 − alpha) paired t confidence interval clears `minimum_effect`
+in that arm's favor. The default margin is zero. The interpretation of
+alpha depends on the paired t assumptions, which can be weak for a small
+set of families with discrete or skewed effects. At zero observed spread
+the interval and winner are null. Confirmations use the frozen spread for
+planning power, including when the fixed budget is smaller than the target.
+
+For judgment workloads, use `forge run --evaluation ... --judge-repeats N`
+with at least two judge calls per artifact and at least two runs per
+project to estimate both sources of variance. Configure the judge to
+produce independent ratings. The report estimates judge variance from
+repeated ratings of each artifact. It estimates run variance from the
+spread of the repeated trajectory means after subtracting the judge
+contribution, with a floor of zero. A missing variance estimate is null.
+Evaluator errors are counted separately and leave the affected arm's
+variance decomposition and the comparison's inference unavailable.
+
+Each arm's report includes family-weighted quality, run and attempt exit
+rates, and measured harness USD per attempted task. Failed runs and
+attempts contribute to their respective denominators, and skipped steps
+contribute zero to trajectory quality. Task cost is null if any attempted
+task lacks dollar telemetry. Evaluator judge calls are outside harness
+telemetry.
+
 ## Start a task from a pinned commit
 
 Add a seed for the project in `forge.toml`. For a project with a prompt at

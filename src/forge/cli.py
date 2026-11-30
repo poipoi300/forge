@@ -6,6 +6,7 @@ uv run forge run habit-tracker url-shortener
 uv run forge run --all
 uv run forge run --prompt "build me a pomodoro timer" --name pomodoro
 uv run forge run habit-tracker --harness pi --repeat 2 --through-step 1
+uv run forge compare plan.json runs/*/*/meta/run.json
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from dataclasses import asdict
 from pathlib import Path
 from tempfile import mkdtemp
 
+from forge.comparison_inputs import load_plan, load_run
 from forge.config import ConfigError, load_config
 from forge.doctor import check_requirements, format_report, terminal_text
 from forge.evaluator import load_evaluation
@@ -65,6 +67,11 @@ def main(argv: list[str] | None = None) -> int:
         "--trust-manifest", action="store_true", help="allow version probes for executables declared by this project"
     )
 
+    comparison = sub.add_parser("compare", help="compare paired evaluated runs or size a confirmation from a pilot")
+    comparison.add_argument("plan", type=Path, help="JSON comparison plan")
+    comparison.add_argument("manifests", type=Path, nargs="+", help="evaluated run.json files")
+    comparison.add_argument("--pilot", action="store_true", help="estimate sizing inputs without choosing a winner")
+
     run = sub.add_parser("run", help="run prompt sequences through an agent harness")
     run.add_argument("projects", nargs="*", help="project names from prompts/")
     run.add_argument("--all", action="store_true", help="run every discovered project")
@@ -74,11 +81,29 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--through-step", type=int, help="stop after this step index (0 = initial only)")
     run.add_argument("--repeat", type=int, default=1, help="number of independent runs per project (default: 1)")
     run.add_argument("--evaluation", type=Path, help="score with a private evaluator bundle (Linux Bubblewrap)")
+    run.add_argument("--judge-repeats", type=int, help="independent blinded ratings per judgment step (default: 1)")
     run.add_argument(
         "--agent-env", action="append", default=[], metavar="NAME", help="pass one host variable to the evaluated agent"
     )
 
     args = parser.parse_args(argv)
+    if args.command == "compare":
+        try:
+            from forge.comparison import compare
+        except ModuleNotFoundError as e:
+            if e.name != "scipy":
+                raise
+            comparison.error("install Forge with the comparison extra to use this command")
+
+        try:
+            plan = load_plan(args.plan, pilot=args.pilot)
+            report = compare(plan, (load_run(path, plan) for path in args.manifests), pilot=args.pilot)
+        except (ConfigError, PromptError) as e:
+            print(f"error: {terminal_text(str(e))}", file=sys.stderr)
+            return 2
+        print(json.dumps(report, indent=2, allow_nan=False))
+        return 0
+
     root = _repo_root()
     try:
         if args.command == "doctor":
@@ -104,6 +129,11 @@ def main(argv: list[str] | None = None) -> int:
         run.error("--repeat must be a positive integer")
     if args.evaluation is None and args.agent_env:
         run.error("--agent-env requires --evaluation")
+    if args.judge_repeats is not None:
+        if args.judge_repeats < 1:
+            run.error("--judge-repeats must be a positive integer")
+        if args.evaluation is None:
+            run.error("--judge-repeats requires --evaluation")
     try:
         evaluation = load_evaluation(args.evaluation, config.workspace_root) if args.evaluation is not None else None
         variables = {name: os.environ[name] for name in args.agent_env}
@@ -147,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.through_step,
                     evaluation=evaluation,
                     agent_environment=agent_environment,
+                    judge_repeats=1 if args.judge_repeats is None else args.judge_repeats,
                 )
             except (ConfigError, PromptError, OSError) as e:
                 print(f"error: {project_prompts.project}: {e}", file=sys.stderr)
