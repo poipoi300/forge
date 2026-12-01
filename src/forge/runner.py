@@ -50,6 +50,7 @@ class StepResult:
     starting_head: str | None = None
     started_at: str | None = None
     duration_s: float | None = None
+    time_limit_s: float | None = None
     exit_reason: ExitReason | None = None
     exit_code: int | None = None
     stdout_log: str | None = None
@@ -209,6 +210,16 @@ def verify_seed(seed: PinnedSeed) -> None:
         _checkout_seed(seed, Path(directory))
 
 
+def freeze_executable(root: Path, command: str, path: Path) -> Path:
+    """Copy an executable to a private path for a fixed evaluation."""
+    executable = shutil.which(str(root / command) if "/" in command else command)
+    if executable is None:
+        raise ConfigError(f"executable not found: {command}")
+    shutil.copyfile(executable, path)
+    path.chmod(0o500)
+    return path
+
+
 def _render_command(harness: HarnessConfig, prompt: str, prompt_path: str, telemetry_path: str) -> tuple[str, ...]:
     fields = {"prompt": prompt, "prompt_path": prompt_path, "telemetry_path": telemetry_path}
     return tuple(_PLACEHOLDER.sub(lambda match: fields[match[1]], part) for part in harness.command)
@@ -290,6 +301,7 @@ def _run_step(
     telemetry_path = meta_dir / f"{name}.telemetry.json"
     started = datetime.now(tz=UTC)
     clock_start = time.monotonic()
+    time_limit_s = config.step_timeout_s
     command: tuple[str, ...] | None = None
     exit_code: int | None = None
     exit_reason: ExitReason = "harness_error"
@@ -305,7 +317,7 @@ def _run_step(
             snapshot(previous, workspace)
         else:
             _seed_workspace(previous, workspace)
-        if step.index == 0 and (seed := config.seeds.get(result.project)) is not None:
+        if previous is None and step.index == 0 and (seed := config.seeds.get(result.project)) is not None:
             starting_head, env = _checkout_seed(seed, workspace)
         if isinstance(frozen_prompt, OSError | ValueError):
             raise frozen_prompt
@@ -317,7 +329,7 @@ def _run_step(
                 cwd=workspace,
                 env=env,
                 capture_output=True,
-                timeout=config.step_timeout_s,
+                timeout=time_limit_s,
                 check=False,
             )
             exit_code = completed.returncode
@@ -336,7 +348,7 @@ def _run_step(
                 command,
                 prompt,
                 workspace,
-                config.step_timeout_s,
+                time_limit_s,
                 agent_environment,
             )
             exit_code = isolated.returncode
@@ -349,7 +361,13 @@ def _run_step(
         stdout = e.stdout or b""
         stderr = e.stderr or b""
     except ConfigError as e:
-        if starting_head is None and command is None and step.index == 0 and result.project in config.seeds:
+        if (
+            previous is None
+            and starting_head is None
+            and command is None
+            and step.index == 0
+            and result.project in config.seeds
+        ):
             shutil.rmtree(workspace)
         stderr = str(e).encode(errors="backslashreplace")
     except FileNotFoundError as e:
@@ -380,6 +398,7 @@ def _run_step(
         starting_head=starting_head,
         started_at=started.isoformat(),
         duration_s=round(duration, 3),
+        time_limit_s=time_limit_s,
         exit_reason=exit_reason,
         exit_code=exit_code,
         stdout_log=stdout_log,

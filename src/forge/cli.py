@@ -33,9 +33,10 @@ from forge.confirmation import (
 from forge.corpus import check_family_targets
 from forge.doctor import check_requirements, format_report, terminal_text
 from forge.evaluator import Evaluation, load_evaluation
+from forge.hillclimb import Hillclimb, run_hillclimb
 from forge.prompts import ProjectPrompts, PromptError, PromptStep, discover_projects, validate_project_name
 from forge.requirements import load_project_requirements
-from forge.runner import AgentEnvironment, RunResult, run_project, verify_seed
+from forge.runner import AgentEnvironment, RunResult, freeze_executable, run_project, verify_seed
 from forge.sandbox import require_private, verify_sandbox
 from forge.splits import Split, Splits, Task, check_assignments, development_task, load_splits, related_test_groups
 
@@ -152,16 +153,6 @@ def _require_private_test_inputs(splits: Splits, workspace_root: Path) -> None:
             require_private(step.path, workspace_root, label="test prompt")
 
 
-def _freeze_harness(root: Path, harness: HarnessConfig, path: Path) -> Path:
-    program = harness.command[0]
-    executable = shutil.which(str(root / program) if "/" in program else program)
-    if executable is None:
-        raise ConfigError(f"harness executable not found: {program}")
-    shutil.copyfile(executable, path)
-    path.chmod(0o500)
-    return path
-
-
 def _check_paired_plan(
     rule: Path,
     baseline: HarnessConfig,
@@ -210,8 +201,12 @@ def _confirm(root: Path, args: argparse.Namespace) -> int:
             verify_seed(task.seed)
     with TemporaryDirectory(prefix="forge-confirmation-") as directory:
         scratch = Path(directory)
-        frozen = _freeze_harness(root, harness, scratch / "candidate")
-        baseline = (control, _freeze_harness(root, control, scratch / "baseline")) if control is not None else None
+        frozen = freeze_executable(root, harness.command[0], scratch / "candidate")
+        baseline = (
+            (control, freeze_executable(root, control.command[0], scratch / "baseline"))
+            if control is not None
+            else None
+        )
         bundle = scratch / "bundle.json"
         shutil.copyfile(args.evaluation, bundle)
         evaluation = load_evaluation(bundle, config.workspace_root)
@@ -253,6 +248,41 @@ def _confirm(root: Path, args: argparse.Namespace) -> int:
         return exit_code
 
 
+def _hillclimb(root: Path, args: argparse.Namespace) -> int:
+    config = load_config(root)
+    if args.splits is not None or args.prompts is not None or (root / "evaluation" / "splits.toml").is_file():
+        splits = _corpus(root, args.splits, args.prompts, config.seeds)
+        task = splits.tasks.get(args.project)
+        if task is None:
+            raise ConfigError(f"unknown project: {args.project}")
+        if task.split == "test":
+            raise ConfigError(f"test projects require `forge confirm`: {task.name}")
+        if splits.test_tasks():
+            _require_private_test_inputs(splits, config.workspace_root)
+        record_run_exposure(config.workspace_root, (task,), splits.tasks.values())
+        project = task.project
+    else:
+        projects = discover_projects(root / "prompts")
+        if args.project not in projects:
+            raise ConfigError(f"unknown project: {args.project}")
+        project = projects[args.project]
+    report, complete = run_hillclimb(
+        root,
+        config,
+        Hillclimb(
+            project,
+            config.harness(args.harness),
+            args.model,
+            args.candidates,
+            args.evaluation,
+            args.feedback_evaluation,
+            args.council,
+        ),
+    )
+    print(report)
+    return 0 if complete else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="forge", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -288,7 +318,15 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--targets", type=Path, help="directory of frozen per-split comparator pilot reports")
     check.add_argument("--evaluation", type=Path, help="evaluator bundle to count toward family targets")
     confirm = sub.add_parser("confirm", help="evaluate a frozen candidate on fresh test trajectories")
-    for command in (run, check, confirm):
+    hillclimb = sub.add_parser("hillclimb", help="run a matched Council on/off pair on an initial task")
+    hillclimb.add_argument("project", help="development or validation project")
+    hillclimb.add_argument("--harness", help="harness from forge.toml")
+    hillclimb.add_argument("--model", required=True, help="model ID passed to the harness")
+    hillclimb.add_argument("--candidates", type=int, required=True, help="fixed number of candidates per arm")
+    hillclimb.add_argument("--evaluation", type=Path, required=True, help="private final evaluator bundle")
+    hillclimb.add_argument("--feedback-evaluation", type=Path, help="separate private test bundle for verifiable tasks")
+    hillclimb.add_argument("--council", type=Path, required=True, help="trusted Council feedback executable")
+    for command in (run, check, confirm, hillclimb):
         command.add_argument("--splits", type=Path, help="split file (default: evaluation/splits.toml)")
         command.add_argument("--prompts", type=Path, help="trusted directory of additional, private prompts")
     confirm.add_argument("projects", nargs="*", help="test projects to confirm (default: every test project)")
@@ -354,6 +392,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.judge_repeats < 1:
                 confirm.error("--judge-repeats must be a positive integer")
             return _confirm(root, args)
+        if args.command == "hillclimb":
+            return _hillclimb(root, args)
         config = load_config(root)
         projects = discover_projects(root / "prompts")
         splits = None

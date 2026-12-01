@@ -264,6 +264,51 @@ across 24 of the 48 existing prompt steps. Use its interfaces as examples and
 choose private cases for actual comparisons. The run manifest records the
 trajectory score, bundle SHA-256, and each step's status and point counts.
 
+### Run a matched Council pair
+
+`forge hillclimb` iterates on a project's initial task in two arms. Each arm
+starts from the same empty workspace or pinned seed and gets the same number
+of candidate attempts, model argument, and wall-clock limit per attempt
+(`step_timeout_s` in `forge.toml`). Configure an offline harness that honors
+the `{model}` argv placeholder and accepts `{prompt}` or `{prompt_path}`.
+Use development or validation tasks for these runs.
+
+```sh
+uv run --locked forge hillclimb habit-tracker --harness offline-agent \
+  --model fixed-model --candidates 3 --council /path/to/council \
+  --feedback-evaluation /path/to/feedback.json --evaluation /path/to/final.json
+```
+
+For verifiable tasks both arms receive aggregate pass counts from the private
+feedback tests. The highest-scoring feedback candidate in each arm is scored
+on separate final cases. The bundles must share the public interface and gate
+files and exercise distinct inputs. For judgment tasks, omit
+`--feedback-evaluation`. The off arm gets no
+evaluation feedback. After candidate generation, the blinded rubric judge
+scores the candidates in shuffled order and selects each arm's best. Ties
+favor the latest successfully scored candidate. Each new attempt starts from
+its arm's latest usable workspace, with feedback tied to that workspace.
+
+The on arm also receives Council feedback between candidates. The trusted
+Council executable reads a JSON request from stdin with the public task,
+interface, aggregate test result when available, and candidate artifacts
+(the gate files and entrypoint for verifiable tasks, or the declared
+artifacts for judgment tasks). It returns
+`{"feedback":"A concrete revision to try next."}`. Use a self-contained
+entrypoint that treats candidate artifacts as untrusted data.
+
+The command prints the path to `meta/hillclimb.json`, which records each
+candidate and its parent, verifies the matched conditions, and reports final
+quality and total cost per arm. Council and rubric judge commands can report
+cost by writing `{"cost_usd":0.05}` to `telemetry.json` in their temporary
+working directory. Report the sum across all model calls made by the command.
+A total is unknown if any attempted call lacks dollar telemetry. Candidate
+failures, including tampering, count as zero. A matched run where no candidate
+received Council feedback reports `no_treatment` and exits 1. It still
+reports both arms' quality and cost. Include these assignments when pooling
+matched runs. One pair gives a descriptive result. Judgment scores are also
+used for selection, so they can be optimistic.
+
 ### Compare two harnesses
 
 Use `forge compare` to estimate the quality difference and plan an

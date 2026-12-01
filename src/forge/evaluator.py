@@ -18,6 +18,7 @@ from forge.hooks.hygiene import check_added_large_files, check_merge_conflict
 from forge.prompts import ProjectPrompts
 from forge.requirements import ConfigError
 from forge.sandbox import require_private, snapshot
+from forge.telemetry import Usage, read_telemetry
 
 from .evaluation_probes import (
     ENTRYPOINT,
@@ -160,34 +161,53 @@ def _verifiable(workspace: Path, plan: Verifiable) -> Score:
     return Score("scored", passed, total)
 
 
-def _judge_once(judge: tuple[str, ...], request: str, total: int) -> int:
+def review_once(judge: tuple[str, ...], request: str, telemetry: Path | None = None) -> object:
+    """Invoke a trusted reviewer with no workspace or run metadata in its input."""
     # A judge receives neither the candidate working directory nor run metadata.
     with TemporaryDirectory(prefix="forge-judge-") as directory:
-        result = subprocess.run(
-            judge,
-            cwd=directory,
-            input=request,
-            capture_output=True,
-            text=True,
-            timeout=_JUDGE_TIMEOUT,
-            check=False,
-        )
+        if telemetry is not None:
+            telemetry.write_text(encode(Usage().manifest()), encoding="utf-8")
+        try:
+            result = subprocess.run(
+                judge,
+                cwd=directory,
+                input=request,
+                capture_output=True,
+                text=True,
+                timeout=_JUDGE_TIMEOUT,
+                check=False,
+            )
+        finally:
+            if telemetry is not None:
+                usage, _ = read_telemetry(Path(directory) / "telemetry.json", b"")
+                telemetry.write_text(encode(usage.manifest()), encoding="utf-8")
     if result.returncode != 0:
-        raise ConfigError(f"rubric judge exited with status {result.returncode}")
-    verdict = json.loads(result.stdout)
+        raise ConfigError(f"judge exited with status {result.returncode}")
+    return json.loads(result.stdout, parse_constant=invalid_constant)
+
+
+def _judge_once(judge: tuple[str, ...], request: str, total: int, telemetry: Path | None = None) -> int:
+    verdict = review_once(judge, request, telemetry)
     if not isinstance(verdict, list) or len(verdict) != total or any(type(item) is not bool for item in verdict):
         raise ConfigError("rubric judge must return one JSON boolean per criterion")
     return sum(verdict)
 
 
-def _judgment(workspace: Path, plan: Judgment, judge: tuple[str, ...], repeats: int) -> Score:
-    total = len(plan.rubric)
+def read_artifacts(workspace: Path, names: tuple[str, ...]) -> dict[str, str]:
+    """Read only named regular candidate files within the artifact size limit."""
     artifacts = {}
-    for name in plan.artifacts:
+    for name in names:
         path = candidate_file(workspace, name)
-        if path is None or path.stat().st_size > _GATE_LIMIT_KB * 1024:
-            return Score("gate_fail", total=total)
-        artifacts[name] = path.read_text(encoding="utf-8", errors="replace")
+        if path is not None and path.stat().st_size <= _GATE_LIMIT_KB * 1024:
+            artifacts[name] = path.read_text(encoding="utf-8", errors="replace")
+    return artifacts
+
+
+def _judgment(workspace: Path, plan: Judgment, judge: tuple[str, ...], repeats: int, telemetry: Path | None) -> Score:
+    total = len(plan.rubric)
+    artifacts = read_artifacts(workspace, plan.artifacts)
+    if any(name not in artifacts for name in plan.artifacts):
+        return Score("gate_fail", total=total)
     request = encode(
         {
             "instructions": (
@@ -199,11 +219,22 @@ def _judgment(workspace: Path, plan: Judgment, judge: tuple[str, ...], repeats: 
             "artifacts": artifacts,
         }
     )
-    passes = tuple(_judge_once(judge, request, total) for _ in range(repeats))
+    passes = tuple(
+        _judge_once(judge, request, total, telemetry / f"judge-{index}.json" if telemetry is not None else None)
+        for index in range(repeats)
+    )
     return Score("scored", sum(passes), total * repeats, passes)
 
 
-def score_step(workspace: Path, evaluation: Evaluation, project: str, position: int, judge_repeats: int = 1) -> Score:
+def score_step(
+    workspace: Path,
+    evaluation: Evaluation,
+    project: str,
+    position: int,
+    judge_repeats: int = 1,
+    *,
+    judge_telemetry: Path | None = None,
+) -> Score:
     """Run scoring under an isolated Python import path, outside the sandbox."""
     result = subprocess.run(
         [
@@ -218,6 +249,7 @@ def score_step(workspace: Path, evaluation: Evaluation, project: str, position: 
             str(position),
             "--judge-repeats",
             str(judge_repeats),
+            *(("--judge-telemetry", str(judge_telemetry.resolve())) if judge_telemetry is not None else ()),
         ],
         cwd="/",
         capture_output=True,
@@ -238,6 +270,7 @@ def main() -> int:
     parser.add_argument("project")
     parser.add_argument("step", type=int)
     parser.add_argument("--judge-repeats", type=int, default=1)
+    parser.add_argument("--judge-telemetry", type=Path)
     args = parser.parse_args()
     if args.judge_repeats < 1:
         parser.error("--judge-repeats must be a positive integer")
@@ -250,7 +283,7 @@ def main() -> int:
         score = (
             _verifiable(workspace, plan)
             if isinstance(plan, Verifiable)
-            else _judgment(workspace, plan, evaluation.judge, args.judge_repeats)
+            else _judgment(workspace, plan, evaluation.judge, args.judge_repeats, args.judge_telemetry)
         )
     except (ConfigError, OSError, ValueError, KeyError, IndexError, subprocess.TimeoutExpired) as e:
         print(str(e), file=sys.stderr)
