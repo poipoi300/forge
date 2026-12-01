@@ -17,6 +17,7 @@ from forge.requirements import ConfigError
 SYSTEM_MOUNTS = tuple(map(Path, ("/usr", "/bin", "/lib", "/lib64", "/etc/ssl", "/etc/pki", "/etc/resolv.conf")))
 PROMPT_PATH = "/run/forge/prompt.md"
 TELEMETRY_PATH = "/run/forge/io/telemetry.json"
+HARNESS_PATH = "/run/forge/harness"
 _PROTECTED_PATH = "/forge-evaluation"
 _PROTECTED_NAMES = ("tests.json", "gate.json", "score.json")
 # inotify write, attribute, close-write, move, create and delete events.
@@ -88,6 +89,8 @@ def run_isolated(
     prompt: Path | None = None,
     telemetry: Path | None = None,
     harness_executable: Path | None = None,
+    agent_mounts: tuple[tuple[Path, str], ...] = (),
+    agent_launcher: tuple[str, ...] = (),
     variables: dict[str, str] | None = None,
     observe: Callable[[], bool] | None = None,
 ) -> SandboxResult:
@@ -128,8 +131,12 @@ def run_isolated(
     if telemetry is not None:
         args.extend(("--bind", str(telemetry), str(Path(TELEMETRY_PATH).parent)))
     if harness_executable is not None:
-        args.extend(("--ro-bind", str(harness_executable), "/run/forge/harness", "--argv0", command[0]))
-        command = ("/run/forge/harness", *command[1:])
+        args.extend(("--ro-bind", str(harness_executable), HARNESS_PATH))
+        if not agent_launcher:
+            args.extend(("--argv0", command[0]))
+        command = (*agent_launcher, HARNESS_PATH, *command[1:])
+    for source, target in agent_mounts:
+        args.extend(("--ro-bind", str(source), target))
     with (
         TemporaryDirectory(prefix="forge-watch-") as directory,
         TemporaryFile() as stdout,

@@ -393,6 +393,46 @@ contribute zero to trajectory quality. Task cost is null if any attempted
 task lacks dollar telemetry. Evaluator judge calls are outside harness
 telemetry.
 
+### Compare Claude Code with pstack
+
+Use `claude-control` and `claude-pstack` with `--evaluation` on the
+same validation tasks. Both arms use Claude Code with the same model,
+effort, turn limit, tools, and starting workspace policy. The treatment
+loads the pinned upstream Claude Code plugin from `forge.toml` read-only
+and invokes `/pstack:poteto-mode` on every attempted step. Its run manifest
+records `pstack_revision`.
+
+Set `FORGE_CLAUDE_API_KEY` for Anthropic, or `FORGE_CLAUDE_AUTH_TOKEN`
+for an authenticated Messages-compatible gateway at `FORGE_CLAUDE_API_URL`.
+Forge keeps the credential on the host. The relay accepts only the configured
+model and local input content, with a separate per-step request cap equal to
+`claude_max_turns` for Messages and token counting. The agent and any shell
+commands it starts stay in the isolated network namespace. Git pushes, PR
+writes, and plugin file edits are blocked by isolation. Forge fetches the
+exact plugin commit on the host and gives the treatment a read-only mount.
+
+```sh
+for arm in claude-control claude-pstack; do
+  uv run --locked forge run VALIDATION_TASK_1 VALIDATION_TASK_2 \
+    --harness "$arm" --splits /private/splits.toml --prompts /private/prompts \
+    --evaluation /private/validation-bundle.json --repeat 2
+done
+uv run --locked forge compare /private/pilot.json RUN_MANIFESTS... --pilot
+```
+
+Use the arm names and the validation families in the comparison plan.
+Pass the manifests for that plan's run budget. The report records the run IDs
+used for each arm. To rerun the headless smoke test with Claude Code,
+Bubblewrap, Git, and curl installed, run this command. It uses a scripted model
+response on loopback and needs no model credential.
+
+```sh
+FORGE_TEST_CLAUDE=1 uv run --locked pytest -q test/test_claude_arms.py
+```
+
+The [validation pilot](evaluation/pstack-validation-pilot.md) records the
+paired scores, input hashes, and eight run IDs.
+
 ### Check splits and confirm on fresh test material
 
 [The versioned split file](evaluation/splits.toml) assigns the public

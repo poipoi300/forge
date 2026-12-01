@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import time
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -17,9 +18,12 @@ from tempfile import TemporaryDirectory
 from typing import Literal
 from uuid import uuid4
 
+from forge import claude_bridge
+from forge.claude_messages import MessagesAPI
 from forge.config import ConfigError, ForgeConfig, HarnessConfig, PinnedSeed
 from forge.evaluator import Evaluation, Score, Verifiable, score_step
 from forge.prompts import ProjectPrompts, PromptStep, validate_project_name
+from forge.pstack import PLUGIN_PATH, stage_plugin
 from forge.sandbox import PROMPT_PATH, TELEMETRY_PATH, SandboxResult, run_isolated, snapshot, verify_sandbox
 from forge.splits import Split
 from forge.telemetry import ExitReason, Usage, read_telemetry
@@ -104,6 +108,7 @@ class RunResult:
     split: Split | None = None
     split_revision: str | None = None
     decision_revision: str | None = None
+    pstack_revision: str | None = None
 
     @property
     def score(self) -> float | None:
@@ -145,6 +150,8 @@ class RunResult:
         if self.split is not None:
             data["split"] = self.split
             data["split_revision"] = self.split_revision
+        if self.pstack_revision is not None:
+            data["pstack_revision"] = self.pstack_revision
         return data
 
 
@@ -222,13 +229,51 @@ def freeze_executable(root: Path, command: str, path: Path) -> Path:
 
 def _render_command(harness: HarnessConfig, prompt: str, prompt_path: str, telemetry_path: str) -> tuple[str, ...]:
     fields = {"prompt": prompt, "prompt_path": prompt_path, "telemetry_path": telemetry_path}
-    return tuple(_PLACEHOLDER.sub(lambda match: fields[match[1]], part) for part in harness.command)
+    command = tuple(_PLACEHOLDER.sub(lambda match: fields[match[1]], part) for part in harness.command)
+    budget = harness.claude_budget
+    if budget is None:
+        return command
+    if harness.pstack_revision is not None:
+        command += ("--plugin-dir", PLUGIN_PATH)
+        prompt = f"/pstack:poteto-mode {prompt}"
+    return (
+        *command,
+        "--model",
+        budget.model,
+        "--max-turns",
+        str(budget.max_turns),
+        "--bare",
+        "--no-session-persistence",
+        "--strict-mcp-config",
+        "--permission-mode",
+        "acceptEdits",
+        "--allowedTools",
+        "Bash",
+        "--disallowedTools",
+        "WebFetch,WebSearch",
+        "--output-format",
+        "json",
+        "--print",
+        prompt,
+    )
 
 
 @dataclass(frozen=True)
 class AgentEnvironment:
     variables: dict[str, str] = field(default_factory=dict)
     frozen_executable: Path | None = None
+    messages_api: MessagesAPI | None = None
+    pstack_plugin: Path | None = None
+
+    def for_harness(self, harness: HarnessConfig, evaluation: Evaluation | None) -> AgentEnvironment:
+        """Validate access to the model before starting an isolated arm."""
+        if harness.claude_budget is None:
+            return self
+        if evaluation is None:
+            raise ConfigError(f"{harness.name} requires --evaluation for isolation")
+        if self.variables:
+            raise ConfigError(f"{harness.name} does not accept --agent-env")
+        return self if self.messages_api is not None else replace(self, messages_api=MessagesAPI.from_environment())
 
 
 def _snapshot_prompt(step: PromptStep) -> PromptSnapshot:
@@ -264,19 +309,41 @@ def _run_evaluated_harness(
     if executable is None:
         raise ConfigError(f"harness executable not found: {command[0]}")
     with TemporaryDirectory(prefix="forge-agent-") as directory:
-        prompt_file = Path(directory) / "prompt.md"
+        scratch = Path(directory)
+        prompt_file = scratch / "prompt.md"
         prompt_file.write_text(prompt, encoding="utf-8")
-        telemetry = Path(directory) / "io"
+        telemetry = scratch / "io"
         telemetry.mkdir()
-        completed = run_isolated(
-            command,
-            workspace,
-            timeout,
-            prompt=prompt_file,
-            telemetry=telemetry,
-            harness_executable=Path(executable).resolve(),
-            variables=environment.variables,
-        )
+        mounts: tuple[tuple[Path, str], ...] = ()
+        launcher: tuple[str, ...] = ()
+        variables = environment.variables
+        with ExitStack() as resources:
+            if harness.claude_budget is not None:
+                assert environment.messages_api is not None
+                socket = scratch / "model.sock"
+                resources.enter_context(environment.messages_api.listen(socket, harness.claude_budget))
+                bridge = "/run/forge/claude_bridge.py"
+                mounts = ((socket, claude_bridge.SOCKET), (Path(__file__).with_name("claude_bridge.py"), bridge))
+                launcher = ("/usr/bin/python3", bridge)
+                variables = {
+                    "ANTHROPIC_API_KEY": "forge-model-gateway",
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                    "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING": "1",
+                }
+                if harness.pstack_revision is not None:
+                    plugin = environment.pstack_plugin or stage_plugin(scratch, harness.pstack_revision)
+                    mounts += ((plugin, PLUGIN_PATH),)
+            completed = run_isolated(
+                command,
+                workspace,
+                timeout,
+                prompt=prompt_file,
+                telemetry=telemetry,
+                harness_executable=Path(executable).resolve(),
+                variables=variables,
+                agent_mounts=mounts,
+                agent_launcher=launcher,
+            )
         usage, reason = read_telemetry(
             telemetry / "telemetry.json",
             completed.stdout if harness.telemetry_format == "claude-json" else b"",
@@ -432,12 +499,13 @@ def run_project(
     if judge_repeats < 1 or (judge_repeats != 1 and evaluation is None):
         raise ConfigError("judge_repeats must be positive and requires an evaluation to exceed one")
     harness = config.harness(harness_name)
+    environment = (agent_environment or AgentEnvironment()).for_harness(harness, evaluation)
     plans = evaluation.plans(project_prompts) if evaluation is not None else ()
     prompts: tuple[PromptSnapshot, ...] = ()
     task_fingerprint = None
     if evaluation is not None:
         verify_sandbox(config.workspace_root)
-        agent_environment = agent_environment or AgentEnvironment()
+        agent_environment = environment
         prompts = tuple(_snapshot_prompt(step) for step in project_prompts.steps)
         task_fingerprint = _task_fingerprint(config, project_prompts, prompts)
     started = datetime.now(tz=UTC)
@@ -513,6 +581,7 @@ def run_project(
         split=split,
         split_revision=split_revision,
         decision_revision=decision_revision,
+        pstack_revision=harness.pstack_revision,
     )
     _write_manifest(run.manifest_path, run.manifest())
     return run

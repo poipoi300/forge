@@ -17,6 +17,7 @@ import os
 import shutil
 import sys
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
@@ -35,6 +36,7 @@ from forge.doctor import check_requirements, format_report, terminal_text
 from forge.evaluator import Evaluation, load_evaluation
 from forge.hillclimb import Hillclimb, run_hillclimb
 from forge.prompts import ProjectPrompts, PromptError, PromptStep, discover_projects, validate_project_name
+from forge.pstack import stage_plugin
 from forge.requirements import load_project_requirements
 from forge.runner import AgentEnvironment, RunResult, freeze_executable, run_project, verify_seed
 from forge.sandbox import require_private, verify_sandbox
@@ -210,6 +212,12 @@ def _confirm(root: Path, args: argparse.Namespace) -> int:
         bundle = scratch / "bundle.json"
         shutil.copyfile(args.evaluation, bundle)
         evaluation = load_evaluation(bundle, config.workspace_root)
+        arms = ((harness, frozen),) if baseline is None else (baseline, (harness, frozen))
+        environments = [
+            AgentEnvironment(variables, executable).for_harness(arm, evaluation) for arm, executable in arms
+        ]
+        revisions = sorted({revision for arm, _ in arms if (revision := arm.pstack_revision) is not None})
+        plugins = {revision: stage_plugin(scratch / revision, revision) for revision in revisions}
         rule = scratch / "decision"
         shutil.copyfile(args.decision_rule, rule)
         if control is not None:
@@ -228,16 +236,17 @@ def _confirm(root: Path, args: argparse.Namespace) -> int:
             judge_repeats=args.judge_repeats,
         )
         print(f"confirmation {confirmation.id}: holdout retired", flush=True)
-        arms = ((harness, frozen),) if baseline is None else (baseline, (harness, frozen))
         exit_code = 0
         run_ids = []
-        for arm, executable in arms:
+        for (arm, _), environment in zip(arms, environments, strict=True):
+            if arm.pstack_revision is not None:
+                environment = replace(environment, pstack_plugin=plugins[arm.pstack_revision])
             status, arm_runs = _run_selected(
                 config,
                 [task.project for task in selected],
                 args,
                 evaluation,
-                AgentEnvironment(variables, executable),
+                environment,
                 harness_name=arm.name,
                 splits=splits,
                 confirmation=confirmation,
@@ -425,10 +434,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         evaluation = load_evaluation(args.evaluation, config.workspace_root) if args.evaluation is not None else None
         variables = {name: os.environ[name] for name in args.agent_env}
+        environment = AgentEnvironment(variables)
+        harness = config.harnesses.get(args.harness or config.default_harness)
+        if harness is not None:
+            environment = environment.for_harness(harness, evaluation)
     except (ConfigError, KeyError) as e:
         print(f"error: {terminal_text(str(e))}", file=sys.stderr)
         return 2
-    agent_environment = AgentEnvironment(variables) if evaluation is not None else None
+    agent_environment = environment if evaluation is not None else None
     catalog = tuple(splits.tasks.values()) if splits is not None else ()
 
     if args.prompt:
@@ -470,19 +483,28 @@ def main(argv: list[str] | None = None) -> int:
     if not selected:
         print("error: no development or validation projects selected", file=sys.stderr)
         return 2
-    try:
-        if splits is not None and not args.prompt:
-            if test_projects:
-                if evaluation is None:
-                    raise ConfigError("use --evaluation to isolate runs when the split file includes test projects")
-                _require_private_test_inputs(splits, config.workspace_root)
-            record_run_exposure(config.workspace_root, (splits.tasks[project.project] for project in selected), catalog)
-    except (ConfigError, OSError) as e:
-        print(f"error: {terminal_text(str(e))}", file=sys.stderr)
-        return 2
-    exit_code, _ = _run_selected(
-        config, selected, args, evaluation, agent_environment, harness_name=args.harness, splits=splits
-    )
+    with ExitStack() as resources:
+        try:
+            if harness is not None and harness.pstack_revision is not None:
+                assert agent_environment is not None
+                scratch = Path(resources.enter_context(TemporaryDirectory(prefix="forge-pstack-")))
+                agent_environment = replace(
+                    agent_environment, pstack_plugin=stage_plugin(scratch, harness.pstack_revision)
+                )
+            if splits is not None and not args.prompt:
+                if test_projects:
+                    if evaluation is None:
+                        raise ConfigError("use --evaluation to isolate runs when the split file includes test projects")
+                    _require_private_test_inputs(splits, config.workspace_root)
+                record_run_exposure(
+                    config.workspace_root, (splits.tasks[project.project] for project in selected), catalog
+                )
+        except (ConfigError, OSError) as e:
+            print(f"error: {terminal_text(str(e))}", file=sys.stderr)
+            return 2
+        exit_code, _ = _run_selected(
+            config, selected, args, evaluation, agent_environment, harness_name=args.harness, splits=splits
+        )
     return exit_code
 
 

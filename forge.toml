@@ -19,6 +19,19 @@ step_timeout_s = 3600
 command = ["claude", "-p", "{prompt}", "--permission-mode", "acceptEdits", "--output-format", "json"]
 telemetry_format = "claude-json"
 
+[harness.claude-control]
+command = ["claude", "--effort", "medium"]
+telemetry_format = "claude-json"
+claude_model = "claude-haiku-5-5"
+claude_max_turns = 24
+
+[harness.claude-pstack]
+command = ["claude", "--effort", "medium"]
+telemetry_format = "claude-json"
+claude_model = "claude-haiku-5-5"
+claude_max_turns = 24
+pstack_revision = "eb55343ae3a4756eb49fee9367d1e870992414b4"
+
 [harness.pi]
 command = ["pi", "--print", "{prompt}"]
 

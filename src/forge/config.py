@@ -14,6 +14,14 @@ _COMMIT_ID = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 
 
 @dataclass(frozen=True)
+class ClaudeBudget:
+    """Shared bounds for Claude Code and the Messages relay."""
+
+    model: str
+    max_turns: int
+
+
+@dataclass(frozen=True)
 class HarnessConfig:
     """One agent CLI the runner can invoke.
 
@@ -21,11 +29,15 @@ class HarnessConfig:
         name: Key of the [harness.<name>] table.
         command: Argv template with optional prompt and telemetry paths.
         telemetry_format: Native output format to read for usage.
+        claude_budget: Enable the Messages relay with a fixed model and turn budget.
+        pstack_revision: Full commit ID of the upstream Claude Code plugin.
     """
 
     name: str
     command: tuple[str, ...]
     telemetry_format: str | None = None
+    claude_budget: ClaudeBudget | None = None
+    pstack_revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,7 +96,31 @@ def load_config(repo_root: Path) -> ForgeConfig:
         telemetry_format = table.get("telemetry_format")
         if telemetry_format is not None and telemetry_format != "claude-json":
             raise ConfigError(f"[harness.{name}] telemetry_format must be 'claude-json' when set")
-        harnesses[name] = HarnessConfig(name=name, command=tuple(command), telemetry_format=telemetry_format)
+        model = table.get("claude_model")
+        turns = table.get("claude_max_turns")
+        claude_budget = None
+        if model is not None or turns is not None:
+            if (
+                not isinstance(model, str)
+                or not model.strip()
+                or type(turns) is not int
+                or turns <= 0
+                or telemetry_format != "claude-json"
+            ):
+                raise ConfigError(f"[harness.{name}] needs a Claude model, positive turn limit, and 'claude-json'")
+            claude_budget = ClaudeBudget(model, turns)
+        pstack_revision = table.get("pstack_revision")
+        if pstack_revision is not None and (
+            claude_budget is None or not isinstance(pstack_revision, str) or not _COMMIT_ID.fullmatch(pstack_revision)
+        ):
+            raise ConfigError(f"[harness.{name}] pstack_revision needs a full Git commit and a Claude budget")
+        harnesses[name] = HarnessConfig(
+            name,
+            tuple(command),
+            telemetry_format,
+            claude_budget,
+            pstack_revision.lower() if pstack_revision is not None else None,
+        )
 
     default_harness = runner.get("default_harness")
     if not isinstance(default_harness, str) or default_harness not in harnesses:
