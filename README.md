@@ -393,6 +393,35 @@ uv run --locked forge confirm new-private-task --splits /private/splits.toml --p
   --evaluation /private/bundle.json --decision-rule /private/decision.txt --harness pinned-candidate
 ```
 
+Before collecting a corpus, freeze the comparison plans and six
+`forge compare --pilot` reports in a private repository. Name each report
+`<split>-<kind>.json` and use that name without `.json` for the comparison
+plan's `split` label. The
+splits are `development`, `validation`, and `test`. The kinds are
+`verifiable` and `judgment`. Use development families for the pilot and
+match the scorer and repeat budget to each target. A pilot without a usable
+family count cannot set a target.
+
+```sh
+uv run --locked forge check-splits --splits /private/splits.toml --prompts /private/prompts \
+  --evaluation /private/corpus-bundle.json --targets /private/targets
+```
+
+This reports available and required independent families for every split
+and scorer, and exits 1 if any target falls short. The bundle must cover
+every held-out trajectory, with a scoring plan for every step. Development
+prompts can stay in the catalog without a plan. Related trajectories share
+one scorer and count together as one family. Retired tests do not count
+toward a fresh confirmation.
+
+Qualify each evaluator before counting its family. Run the evaluator on a
+known-good, a near-miss, and a broken submission for every step, and record
+the scores and bundle revision. Require strictly descending scores. For
+judgment steps, score those artifacts with the same blinded judge and repeat
+budget planned for the corpus. Score reference submissions directly with
+`forge.evaluator.score_step` so the holdout remains available for a future
+confirmation. Keep references, probes, rubrics, and results private.
+
 Regular runs can select development and validation projects. `run --all`
 skips test projects, which are reserved for `confirm`. When the catalog
 includes test projects, regular runs require `--evaluation` for isolation.

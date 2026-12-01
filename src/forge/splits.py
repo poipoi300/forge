@@ -96,10 +96,15 @@ def _prompt_match(left: Task, right: Task) -> tuple[str, str] | None:
 
 def related_test_groups(tasks: Iterable[Task]) -> list[tuple[str, ...]]:
     """Treat linked test trajectories as one independent unit."""
-    tests = tuple(task for task in tasks if task.split == "test")
-    groups = {task.name: set(task.groups()) for task in tests}
-    components = {task.name: {task.name} for task in tests}
-    for left, right in combinations(tests, 2):
+    return related_groups(task for task in tasks if task.split == "test")
+
+
+def related_groups(tasks: Iterable[Task]) -> list[tuple[str, ...]]:
+    """Find independent families after joining all related trajectories."""
+    tasks = tuple(tasks)
+    groups = {task.name: set(task.groups()) for task in tasks}
+    components = {task.name: {task.name} for task in tasks}
+    for left, right in combinations(tasks, 2):
         first, second = components[left.name], components[right.name]
         if first is second:
             continue

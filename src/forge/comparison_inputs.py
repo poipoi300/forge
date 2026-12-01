@@ -16,6 +16,7 @@ from forge.prompts import PromptError, validate_project_name
 from forge.telemetry import ExitReason
 
 EXIT_REASONS: tuple[str, ...] = get_args(ExitReason.__value__)
+FAMILY_SEARCH_LIMIT = 1_000_000
 
 
 @dataclass(frozen=True)
@@ -157,6 +158,34 @@ def load_plan(path: Path, *, pilot: bool) -> ComparisonPlan:
         sd,
         sha256(content).hexdigest(),
     )
+
+
+def load_pilot_target(path: Path, split: str) -> int:
+    """Read a usable family target from a frozen comparator pilot report."""
+    try:
+        report = _object(json.loads(path.read_bytes(), object_pairs_hook=_unique_keys), "pilot report")
+        sizing = _object(report["sizing"], "sizing")
+        required, spread = sizing["families_required"], sizing["paired_sd"]
+        pilot_families = report["family_count"]
+        if (
+            type(report["schema_version"]) is not int
+            or report["schema_version"] != 1
+            or report["mode"] != "pilot"
+            or report["split"] != split
+            or type(required) is not int
+            or not 2 <= required <= FAMILY_SEARCH_LIMIT
+            or type(pilot_families) is not int
+            or pilot_families < 2
+            or not isinstance(spread, int | float)
+            or isinstance(spread, bool)
+            or not 0 < spread <= math.sqrt(2)
+            or spread != report["observed_paired_sd"]
+            or report["unverified_projects"] != []
+        ):
+            raise ValueError("invalid pilot sizing fields")
+    except (ConfigError, OSError, ValueError, KeyError, RecursionError) as e:
+        raise ConfigError(f"{path}: need a {split} pilot report with a usable family target: {e}") from e
+    return required
 
 
 def _exit_reason(value: object) -> str:

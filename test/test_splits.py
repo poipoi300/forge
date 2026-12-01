@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from forge import cli, sandbox
+from forge.comparison_inputs import FAMILY_SEARCH_LIMIT
 from forge.config import ConfigError, load_config
 from forge.confirmation import reserve_holdout
 from forge.evaluator import load_evaluation
@@ -145,6 +146,186 @@ def _bundle(path: Path, name: str, expected: int = 42) -> Path:
         "gate_files": ["forge-app"],
     }
     return _file(path, json.dumps({"projects": {name: [step]}}))
+
+
+@pytest.fixture
+def corpus_args(repo: Path) -> list[str]:
+    extra = repo / "private"
+    sections = [_assignment("catalog")]
+    projects = json.loads(_bundle(repo / "bundle.json", "catalog").read_text())["projects"]
+    verifiable = projects["catalog"]
+    judgment = [{"artifacts": ["review.md"], "rubric": ["Names a measurable rollback condition."]}]
+    for split in ("development", "validation", "test"):
+        for kind in ("verifiable", "judgment"):
+            label = f"{split}-{kind}"
+            _file(
+                repo / "targets" / f"{label}.json",
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "mode": "pilot",
+                        "split": label,
+                        "family_count": 2,
+                        "observed_paired_sd": 0.1,
+                        "unverified_projects": [],
+                        "sizing": {"families_required": 2, "paired_sd": 0.1},
+                    }
+                ),
+            )
+    entries: tuple[tuple[str, str, str, list[dict[str, Any]], dict[str, object]], ...] = (
+        ("catalog-variant", PUBLIC, "development", verifiable, {"family": "catalog"}),
+        ("stats", PRIVATE, "validation", verifiable, {}),
+        ("palette", NEW_PRIVATE, "test", judgment, {}),
+        ("music", "Explain the sonata's contrasting motifs with references to the score.", "test", judgment, {}),
+    )
+    for name, prompt, split, plans, fields in entries:
+        _file(extra / f"{name}.md", prompt)
+        sections.append(_assignment(name, split, **fields))
+        projects[name] = plans
+    splits = _assignments(repo / "extended.toml", *sections)
+    bundle = _file(repo / "bundle.json", json.dumps({"projects": projects, "judge": ["judge"]}))
+    return [
+        "check-splits",
+        "--splits",
+        str(splits),
+        "--prompts",
+        str(extra),
+        "--evaluation",
+        str(bundle),
+        "--targets",
+        str(repo / "targets"),
+    ]
+
+
+def test_corpus_targets_are_checked_per_split_and_scorer(
+    corpus_args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(corpus_args) == 1
+    out = capsys.readouterr().out
+    assert "development verifiable: 1/2 independent families" in out
+    assert "validation verifiable: 1/2 independent families" in out
+    assert "test verifiable: 0/2 independent families" in out
+    assert "test judgment: 2/2 independent families" in out
+
+
+def test_frozen_corpus_targets_can_all_be_met(
+    repo: Path, corpus_args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    additions = (
+        ("orbit", "Find the orbital period of a satellite given its altitude.", "development", "catalog"),
+        ("proof", "Review a proposed proof that every planar graph has a particular coloring.", "development", "music"),
+        ("index", "Assess the structure of an encyclopedia index for a young reader.", "development", "music"),
+        ("weigh", "Convert calibrated weights into user-selected SI units.", "validation", "stats"),
+        ("cook", "Design a lesson introducing knife skills to adult cooking students.", "validation", "music"),
+        ("flood", "Evaluate the tradeoffs in a proposal to relocate homes after flooding.", "validation", "music"),
+        ("hourly", "Compute payroll for employees with irregular work schedules.", "test", "stats"),
+        ("patrol", "Route park staff to cover a sequence of ordered checkpoints.", "test", "stats"),
+    )
+    splits = repo / "extended.toml"
+    bundle = repo / "bundle.json"
+    evaluation = json.loads(bundle.read_text())
+    with splits.open("a") as stream:
+        for name, prompt, split, plan_source in additions:
+            _file(repo / "private" / f"{name}.md", prompt)
+            stream.write("\n" + _assignment(name, split))
+            evaluation["projects"][name] = evaluation["projects"][plan_source]
+    bundle.write_text(json.dumps(evaluation))
+    assert cli.main(corpus_args) == 0
+    out = capsys.readouterr().out
+    assert out.count("2/2 independent families") == 6
+
+
+@pytest.mark.parametrize(
+    "change", ["missing", "wrong split", "unknown target", "over limit", "confirmation", "bad schema", "assumed spread"]
+)
+def test_unusable_sizing_reports_fail_the_corpus_check(
+    repo: Path, corpus_args: list[str], capsys: pytest.CaptureFixture[str], change: str
+) -> None:
+    path = repo / "targets" / "development-verifiable.json"
+    report = json.loads(path.read_text())
+    if change == "missing":
+        path.unlink()
+    else:
+        match change:
+            case "wrong split":
+                report["split"] = "test-verifiable"
+            case "unknown target":
+                report["sizing"]["families_required"] = None
+            case "over limit":
+                report["sizing"]["families_required"] = FAMILY_SEARCH_LIMIT + 1
+            case "confirmation":
+                report["mode"] = "confirmation"
+            case "bad schema":
+                report["schema_version"] = True
+            case "assumed spread":
+                report["observed_paired_sd"] = 0
+        path.write_text(json.dumps(report))
+    assert cli.main(corpus_args) == 2
+    assert "need a development-verifiable pilot report with a usable family target" in capsys.readouterr().err
+
+
+def test_corpus_targets_reject_duplicate_sizing_fields(
+    repo: Path, corpus_args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = repo / "targets" / "development-verifiable.json"
+    path.write_text(path.read_text().replace('"families_required":', '"families_required": 3, "families_required":'))
+    assert cli.main(corpus_args) == 2
+    assert "duplicate JSON object key" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("change", ["unregistered", "missing", "mixed"])
+def test_corpus_targets_require_complete_evaluators_for_heldout_trajectories(
+    repo: Path, corpus_args: list[str], capsys: pytest.CaptureFixture[str], change: str
+) -> None:
+    bundle = repo / "bundle.json"
+    evaluation = json.loads(bundle.read_text())
+    projects = evaluation["projects"]
+    match change:
+        case "unregistered":
+            projects["unknown"] = projects["stats"]
+            expected = "evaluation bundle contains unregistered projects: unknown"
+        case "missing":
+            del projects["stats"]
+            expected = "stats: evaluation bundle needs one plan for each planned step"
+        case other:
+            assert other == "mixed"
+            _file(repo / "private/stats_follow-up_1.md", "Summarize method choices for the instrumentation review.")
+            projects["stats"].extend(projects["music"])
+            expected = "stats: a corpus trajectory must use one scoring kind throughout"
+    bundle.write_text(json.dumps(evaluation))
+    assert cli.main(corpus_args) == 2
+    assert expected in capsys.readouterr().err
+
+
+def test_corpus_targets_exclude_used_test_families(
+    repo: Path, corpus_args: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(cli, "check_corpus_exposure", lambda *_: ["music"])
+    assert cli.main(corpus_args) == 1
+    out = capsys.readouterr().out
+    assert "Used test projects: music" in out
+    assert "test judgment: 1/2 independent families" in out
+
+
+def test_a_test_family_cannot_count_toward_both_scoring_targets(
+    repo: Path, corpus_args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    _file(repo / "private/related.md", "Distribute additional paint samples evenly among a fixed number of trays.")
+    with (repo / "extended.toml").open("a") as stream:
+        stream.write("\n" + _assignment("related", "test", family="palette"))
+    bundle = repo / "bundle.json"
+    evaluation = json.loads(bundle.read_text())
+    evaluation["projects"]["related"] = evaluation["projects"]["stats"]
+    bundle.write_text(json.dumps(evaluation))
+    assert cli.main(corpus_args) == 2
+    assert "related trajectories must share one scoring kind: palette, related" in capsys.readouterr().err
+
+
+def test_corpus_targets_need_an_evaluation_bundle(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as error:
+        cli.main(["check-splits", "--targets", str(repo)])
+    assert error.value.code == 2
+    assert "--targets and --evaluation must be supplied together" in capsys.readouterr().err
 
 
 def _holdout(repo: Path, name: str, prompt: str, *, expected: int = 42) -> list[str]:

@@ -7,10 +7,8 @@ from statistics import mean, stdev, variance
 
 from scipy.stats import nct, t
 
-from forge.comparison_inputs import EXIT_REASONS, ComparisonPlan, ScoredRun
+from forge.comparison_inputs import EXIT_REASONS, FAMILY_SEARCH_LIMIT, ComparisonPlan, ScoredRun
 from forge.config import ConfigError
-
-_MAX_FAMILIES = 1_000_000
 
 type FamilyRuns = dict[str, tuple[tuple[ScoredRun, ...], ...]]
 
@@ -127,9 +125,9 @@ def _power(families: int, standard_effect: float, alpha: float) -> float:
 def _family_target(standard_effect: float, alpha: float, power: float) -> int | None:
     low, high = 1, 2
     while _power(high, standard_effect, alpha) < power:
-        if high == _MAX_FAMILIES:
+        if high == FAMILY_SEARCH_LIMIT:
             return None
-        low, high = high, min(high * 2, _MAX_FAMILIES)
+        low, high = high, min(high * 2, FAMILY_SEARCH_LIMIT)
     while high - low > 1:
         mid = (high + low) // 2
         if _power(mid, standard_effect, alpha) < power:
@@ -199,7 +197,7 @@ def compare(plan: ComparisonPlan, runs: Iterable[ScoredRun], *, pilot: bool) -> 
             "target_power": plan.power,
             "paired_sd": planning_sd,
             "families_required": required,
-            "family_search_limit": _MAX_FAMILIES,
+            "family_search_limit": FAMILY_SEARCH_LIMIT,
             "power_at_family_count": achieved_power,
             "meets_target_power": achieved_power >= plan.power if achieved_power is not None else None,
         },

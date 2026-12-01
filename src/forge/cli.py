@@ -30,6 +30,7 @@ from forge.confirmation import (
     record_run_exposure,
     reserve_holdout,
 )
+from forge.corpus import check_family_targets
 from forge.doctor import check_requirements, format_report, terminal_text
 from forge.evaluator import Evaluation, load_evaluation
 from forge.prompts import ProjectPrompts, PromptError, PromptStep, discover_projects, validate_project_name
@@ -284,6 +285,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     check = sub.add_parser("check-splits", help="validate corpus assignments and check for leakage")
+    check.add_argument("--targets", type=Path, help="directory of frozen per-split comparator pilot reports")
+    check.add_argument("--evaluation", type=Path, help="evaluator bundle to count toward family targets")
     confirm = sub.add_parser("confirm", help="evaluate a frozen candidate on fresh test trajectories")
     for command in (run, check, confirm):
         command.add_argument("--splits", type=Path, help="split file (default: evaluation/splits.toml)")
@@ -329,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(asdict(report)) if args.json else format_report(report))
             return 0 if report.ok else 1
         if args.command == "check-splits":
+            if (args.targets is None) != (args.evaluation is None):
+                check.error("--targets and --evaluation must be supplied together")
             config = load_config(root) if (root / CONFIG_FILENAME).is_file() else None
             workspace = config.workspace_root if config is not None else root / "runs"
             splits = _corpus(root, args.splits, args.prompts, config.seeds if config is not None else {})
@@ -336,6 +341,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Checked {len(splits.tasks)} split assignments")
             if used:
                 print(f"Used test projects: {', '.join(used)}")
+            if args.targets is not None:
+                evaluation = load_evaluation(args.evaluation, workspace)
+                counts = check_family_targets(splits, evaluation, args.targets, used)
+                for count in counts:
+                    print(f"{count.split} {count.kind}: {count.available}/{count.required} independent families")
+                return int(any(count.available < count.required for count in counts))
             return 0
         if args.command == "confirm":
             if args.repeat < 1:
