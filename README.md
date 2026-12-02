@@ -487,6 +487,9 @@ splits are `development`, `validation`, and `test`. The kinds are
 match the scorer and repeat budget to each target. A pilot without a usable
 family count cannot set a target.
 
+The [corpus sizing and admission report](evaluation/corpus-pilot.md) records
+the current targets, qualified family counts, and assumptions.
+
 ```sh
 uv run --locked forge check-splits --splits /private/splits.toml --prompts /private/prompts \
   --evaluation /private/corpus-bundle.json --targets /private/targets
