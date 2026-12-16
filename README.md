@@ -370,7 +370,10 @@ fingerprint appear in `unverified_projects` and yield descriptive results.
 
 The report includes the plan SHA-256 and run IDs. It names a winner when the
 two-sided (1 − alpha) paired t confidence interval clears `minimum_effect`
-in that arm's favor. The default margin is zero. The interpretation of
+in that arm's favor. The default margin is zero. `underpowered` is true
+unless the planning power at the report's family count meets the target.
+Unknown power counts as underpowered. `sizing.families_short` gives the
+number of additional families the target needs. The interpretation of
 alpha depends on the paired t assumptions, which can be weak for a small
 set of families with discrete or skewed effects. At zero observed spread
 the interval and winner are null. Confirmations use the frozen spread for
@@ -488,7 +491,9 @@ match the scorer and repeat budget to each target. A pilot without a usable
 family count cannot set a target.
 
 The [corpus sizing and admission report](evaluation/corpus-pilot.md) records
-the current targets, qualified family counts, and assumptions.
+the current targets, qualified family counts, and assumptions. The
+[final power report](evaluation/power-report.md) gives the corpus's power and
+the families it still needs.
 
 ```sh
 uv run --locked forge check-splits --splits /private/splits.toml --prompts /private/prompts \
@@ -496,11 +501,14 @@ uv run --locked forge check-splits --splits /private/splits.toml --prompts /priv
 ```
 
 This reports available and required independent families for every split
-and scorer, and exits 1 if any target falls short. The bundle must cover
-every held-out trajectory, with a scoring plan for every step. Development
-prompts can stay in the catalog without a plan. Related trajectories share
-one scorer and count together as one family. Retired tests do not count
-toward a fresh confirmation.
+and scorer, and exits 1 if any target falls short. Each line also gives the
+confirmation power on the available families and any shortfall. It also
+gives the family target at each end of the (1 − alpha) chi-square interval
+for the pilot's paired SD. The command needs the `comparison` extra.
+The bundle must cover every held-out trajectory, with a scoring plan for
+every step. Development prompts can stay in the catalog without a plan.
+Related trajectories share one scorer and count together as one family.
+Retired tests do not count toward a fresh confirmation.
 
 Qualify each evaluator before counting its family. Run the evaluator on a
 known-good, a near-miss, and a broken submission for every step, and record

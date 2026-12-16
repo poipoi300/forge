@@ -109,6 +109,11 @@ def _families(value: object) -> dict[str, tuple[str, ...]]:
     return result
 
 
+def _check_sizing_inputs(target: float, margin: float, alpha: float, power: float) -> None:
+    if not margin < target or not 0 < alpha / 2 < 0.5 or not 0.5 < power < 1:
+        raise ConfigError("require minimum_effect < target_effect, 0 < alpha < 1 and 0.5 < power < 1")
+
+
 def load_plan(path: Path, *, pilot: bool) -> ComparisonPlan:
     try:
         content = path.read_bytes()
@@ -128,8 +133,7 @@ def load_plan(path: Path, *, pilot: bool) -> ComparisonPlan:
         margin = _number(raw.pop("minimum_effect", 0), "minimum_effect", 1)
         alpha = _number(raw.pop("alpha"), "alpha", 1)
         power = _number(raw.pop("power"), "power", 1)
-        if not margin < target or not 0 < alpha / 2 < 0.5 or not 0.5 < power < 1:
-            raise ConfigError("require minimum_effect < target_effect, 0 < alpha < 1 and 0.5 < power < 1")
+        _check_sizing_inputs(target, margin, alpha, power)
         repeats = _integer(raw.pop("runs_per_project"), "runs_per_project", 1)
         judges = _integer(raw.pop("judge_repeats"), "judge_repeats", 1)
         families = _families(raw.pop("families"))
@@ -160,8 +164,21 @@ def load_plan(path: Path, *, pilot: bool) -> ComparisonPlan:
     )
 
 
-def load_pilot_target(path: Path, split: str) -> int:
-    """Read a usable family target from a frozen comparator pilot report."""
+@dataclass(frozen=True)
+class PilotSizing:
+    """The sizing inputs and family target frozen in one comparator pilot report."""
+
+    target_effect: float
+    minimum_effect: float
+    alpha: float
+    power: float
+    paired_sd: float
+    pilot_families: int
+    families_required: int
+
+
+def load_pilot_sizing(path: Path, split: str) -> PilotSizing:
+    """Read a usable family target and the inputs that produced it from a frozen pilot report."""
     try:
         report = _object(json.loads(path.read_bytes(), object_pairs_hook=_unique_keys), "pilot report")
         sizing = _object(report["sizing"], "sizing")
@@ -183,9 +200,14 @@ def load_pilot_target(path: Path, split: str) -> int:
             or report["unverified_projects"] != []
         ):
             raise ValueError("invalid pilot sizing fields")
+        target = _number(sizing["target_effect"], "target_effect", 1)
+        margin = _number(sizing["minimum_effect"], "minimum_effect", 1)
+        alpha = _number(sizing["alpha"], "alpha", 1)
+        power = _number(sizing["target_power"], "target_power", 1)
+        _check_sizing_inputs(target, margin, alpha, power)
     except (ConfigError, OSError, ValueError, KeyError, RecursionError) as e:
         raise ConfigError(f"{path}: need a {split} pilot report with a usable family target: {e}") from e
-    return required
+    return PilotSizing(target, margin, alpha, power, float(spread), pilot_families, required)
 
 
 def _exit_reason(value: object) -> str:

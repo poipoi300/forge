@@ -21,8 +21,9 @@ from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
+from typing import TYPE_CHECKING
 
-from forge.comparison_inputs import load_plan, load_run
+from forge.comparison_inputs import FAMILY_SEARCH_LIMIT, load_plan, load_run
 from forge.config import CONFIG_FILENAME, ConfigError, ForgeConfig, HarnessConfig, PinnedSeed, load_config
 from forge.confirmation import (
     Confirmation,
@@ -31,7 +32,7 @@ from forge.confirmation import (
     record_run_exposure,
     reserve_holdout,
 )
-from forge.corpus import check_family_targets
+from forge.corpus import FamilyCount, check_family_targets
 from forge.doctor import check_requirements, format_report, terminal_text
 from forge.evaluator import Evaluation, load_evaluation
 from forge.hillclimb import Hillclimb, run_hillclimb
@@ -41,6 +42,9 @@ from forge.requirements import load_project_requirements
 from forge.runner import AgentEnvironment, RunResult, freeze_executable, run_project, verify_seed
 from forge.sandbox import require_private, verify_sandbox
 from forge.splits import Split, Splits, Task, check_assignments, development_task, load_splits, related_test_groups
+
+if TYPE_CHECKING:
+    from forge.comparison import CorpusPower
 
 
 def _repo_root() -> Path:
@@ -97,6 +101,23 @@ def _corpus(root: Path, split_file: Path | None, extra_prompts: Path | None, see
             if replace(proposed, history=task.history) != task or not set(task.history).issubset(proposed.history):
                 raise ConfigError(f"alternate split file changes the registered assignment for {name}")
     return splits
+
+
+def _family_count(count: int | None) -> str:
+    return str(count) if count is not None else f"over {FAMILY_SEARCH_LIMIT:,}"
+
+
+def _power_line(count: FamilyCount, power: CorpusPower) -> str:
+    sizing = count.sizing
+    low, high = power.families_at_sd_bounds
+    short = power.families_short
+    shortfall = f", underpowered by {short} {'family' if short == 1 else 'families'}" if short else ""
+    confidence = 100 * (1 - sizing.alpha)
+    return (
+        f"{count.split} {count.kind}: {count.available}/{sizing.families_required} independent families, "
+        f"power {power.power:.2f} of {sizing.power:.2f}{shortfall}; "
+        f"{_family_count(low)} to {_family_count(high)} families across the {confidence:g}% paired SD interval"
+    )
 
 
 def _run_selected(
@@ -389,11 +410,18 @@ def main(argv: list[str] | None = None) -> int:
             if used:
                 print(f"Used test projects: {', '.join(used)}")
             if args.targets is not None:
+                try:
+                    from forge.comparison import corpus_power
+                except ModuleNotFoundError as e:
+                    if e.name != "scipy":
+                        raise
+                    check.error("install Forge with the comparison extra to use --targets")
                 evaluation = load_evaluation(args.evaluation, workspace)
                 counts = check_family_targets(splits, evaluation, args.targets, used)
-                for count in counts:
-                    print(f"{count.split} {count.kind}: {count.available}/{count.required} independent families")
-                return int(any(count.available < count.required for count in counts))
+                powers = [(count, corpus_power(count.sizing, count.available)) for count in counts]
+                for count, power in powers:
+                    print(_power_line(count, power))
+                return int(any(power.families_short for _, power in powers))
             return 0
         if args.command == "confirm":
             if args.repeat < 1:
