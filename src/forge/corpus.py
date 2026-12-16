@@ -7,7 +7,7 @@ from itertools import product
 from pathlib import Path
 from typing import Literal, get_args
 
-from .comparison_inputs import load_pilot_target
+from .comparison_inputs import PilotSizing, load_pilot_sizing
 from .evaluator import Evaluation, Judgment, Verifiable
 from .requirements import ConfigError
 from .splits import Split, Splits, related_groups
@@ -20,7 +20,7 @@ class FamilyCount:
     split: Split
     kind: TaskKind
     available: int
-    required: int
+    sizing: PilotSizing
 
 
 def check_family_targets(
@@ -55,7 +55,7 @@ def check_family_targets(
 
     return [
         FamilyCount(
-            split, kind, counts[split, kind], load_pilot_target(targets / f"{split}-{kind}.json", f"{split}-{kind}")
+            split, kind, counts[split, kind], load_pilot_sizing(targets / f"{split}-{kind}.json", f"{split}-{kind}")
         )
         for split, kind in product(get_args(Split.__value__), get_args(TaskKind.__value__))
     ]

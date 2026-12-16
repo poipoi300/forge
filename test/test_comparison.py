@@ -118,6 +118,8 @@ def test_confirmation_uses_paired_confidence_interval_and_practical_margin(
     ]
     report = _report(capsys, _plan(tmp_path), *runs)
     assert report["winner"] == winner
+    assert report["underpowered"] is True
+    assert report["sizing"]["families_short"] == 4
     assert report["family_count"] == 2
     assert report["quality_difference"] == pytest.approx(sum(effects) / 2)
     assert report["plan_sha256"] == sha256((tmp_path / "plan.json").read_bytes()).hexdigest()
@@ -240,10 +242,30 @@ def test_pilot_zero_spread_and_unachievable_power_are_explicit(
     report = _report(capsys, _plan(tmp_path, pilot=True), *runs, pilot=True)
     assert report["sizing"]["families_required"] is None
     assert report["sizing"]["paired_sd"] is None
+    assert report["sizing"]["families_short"] is None
+    assert report["underpowered"] is True
     plan = _plan(tmp_path, target_effect=0.0500001, paired_sd=0.5)
     report = _report(capsys, plan, *runs)
     assert report["sizing"]["families_required"] is None
+    assert report["sizing"]["families_short"] is None
     assert report["sizing"]["meets_target_power"] is False
+    assert report["underpowered"] is True
+
+
+def test_confirmation_with_enough_families_is_not_labelled_underpowered(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runs = [
+        _run(tmp_path, project, arm, 0.5 + (effect if arm == "new" else 0.0))
+        for project, effect in (("p1", 0.3), ("p2", 0.32))
+        for arm in ("base", "new")
+    ]
+    report = _report(capsys, _plan(tmp_path, paired_sd=0.01), *runs)
+    assert report["winner"] == "new"
+    assert report["underpowered"] is False
+    assert report["sizing"]["families_required"] == 2
+    assert report["sizing"]["families_short"] == 0
+    assert report["sizing"]["meets_target_power"] is True
 
 
 @pytest.mark.parametrize("pilot", [False, True])

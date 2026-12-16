@@ -2,12 +2,13 @@
 
 from collections import defaultdict
 from collections.abc import Iterable
+from dataclasses import dataclass
 from math import inf, isfinite, sqrt, ulp
 from statistics import mean, stdev, variance
 
-from scipy.stats import nct, t
+from scipy.stats import chi2, nct, t
 
-from forge.comparison_inputs import EXIT_REASONS, FAMILY_SEARCH_LIMIT, ComparisonPlan, ScoredRun
+from forge.comparison_inputs import EXIT_REASONS, FAMILY_SEARCH_LIMIT, ComparisonPlan, PilotSizing, ScoredRun
 from forge.config import ConfigError
 
 type FamilyRuns = dict[str, tuple[tuple[ScoredRun, ...], ...]]
@@ -137,6 +138,32 @@ def _family_target(standard_effect: float, alpha: float, power: float) -> int | 
     return high
 
 
+@dataclass(frozen=True)
+class CorpusPower:
+    """Confirmation power on the families a corpus has, and how far its target moves with the pilot spread."""
+
+    power: float
+    families_short: int
+    families_at_sd_bounds: tuple[int | None, int | None]
+
+
+def corpus_power(sizing: PilotSizing, available: int) -> CorpusPower:
+    """Bound the target with the (1 - alpha) chi-square interval of the pilot's paired SD."""
+    margin = sizing.target_effect - sizing.minimum_effect
+    if _family_target(margin / sizing.paired_sd, sizing.alpha, sizing.power) != sizing.families_required:
+        raise ConfigError("the pilot's family target does not match its sizing inputs")
+    df = sizing.pilot_families - 1
+    tail = sizing.alpha / 2
+    bounds = (
+        sizing.paired_sd * sqrt(df / float(chi2.isf(tail, df))),
+        sizing.paired_sd * sqrt(df / float(chi2.ppf(tail, df))),
+    )
+    low, high = (_family_target(margin / sd, sizing.alpha, sizing.power) for sd in bounds)
+    # A paired t interval needs two families; with fewer, no confirmation can choose a winner.
+    power = _power(available, margin / sizing.paired_sd, sizing.alpha) if available >= 2 else 0.0
+    return CorpusPower(power, max(0, sizing.families_required - available), (low, high))
+
+
 def compare(plan: ComparisonPlan, runs: Iterable[ScoredRun], *, pilot: bool) -> dict[str, object]:
     """Use one quality contrast per family, regardless of its project or run count."""
     arms, unused, unverified = _group(plan, runs, pilot=pilot)
@@ -165,11 +192,14 @@ def compare(plan: ComparisonPlan, runs: Iterable[ScoredRun], *, pilot: bool) -> 
     planning_sd = plan.paired_sd
     if pilot and usable and observed_sd > 0:
         planning_sd = observed_sd
-    required = achieved_power = None
+    required = achieved_power = short = None
     if planning_sd is not None:
         standard_effect = (plan.target_effect - plan.minimum_effect) / planning_sd
         required = _family_target(standard_effect, plan.alpha, plan.power)
         achieved_power = _power(count, standard_effect, plan.alpha)
+        if required is not None:
+            short = max(0, required - count)
+    meets_target = achieved_power >= plan.power if achieved_power is not None else None
     return {
         "schema_version": 1,
         "mode": "pilot" if pilot else "confirmation",
@@ -187,6 +217,7 @@ def compare(plan: ComparisonPlan, runs: Iterable[ScoredRun], *, pilot: bool) -> 
         "quality_difference_ci": interval,
         "observed_paired_sd": observed_sd,
         "winner": winner,
+        "underpowered": meets_target is not True,
         "arms": reports,
         "unverified_projects": unverified,
         "unused_pilot_runs": unused,
@@ -198,7 +229,8 @@ def compare(plan: ComparisonPlan, runs: Iterable[ScoredRun], *, pilot: bool) -> 
             "paired_sd": planning_sd,
             "families_required": required,
             "family_search_limit": FAMILY_SEARCH_LIMIT,
+            "families_short": short,
             "power_at_family_count": achieved_power,
-            "meets_target_power": achieved_power >= plan.power if achieved_power is not None else None,
+            "meets_target_power": meets_target,
         },
     }

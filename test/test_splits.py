@@ -3,16 +3,19 @@
 import json
 import shutil
 import sqlite3
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
+from importlib.abc import MetaPathFinder
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from forge import cli, sandbox
-from forge.comparison_inputs import FAMILY_SEARCH_LIMIT
+from forge.comparison import corpus_power
+from forge.comparison_inputs import FAMILY_SEARCH_LIMIT, PilotSizing
 from forge.config import ConfigError, load_config
 from forge.confirmation import reserve_holdout
 from forge.evaluator import load_evaluation
@@ -166,9 +169,16 @@ def corpus_args(repo: Path) -> list[str]:
                         "mode": "pilot",
                         "split": label,
                         "family_count": 2,
-                        "observed_paired_sd": 0.1,
+                        "observed_paired_sd": 0.01,
                         "unverified_projects": [],
-                        "sizing": {"families_required": 2, "paired_sd": 0.1},
+                        "sizing": {
+                            "target_effect": 0.95,
+                            "minimum_effect": 0.05,
+                            "alpha": 0.05,
+                            "target_power": 0.8,
+                            "paired_sd": 0.01,
+                            "families_required": 2,
+                        },
                     }
                 ),
             )
@@ -202,10 +212,51 @@ def test_corpus_targets_are_checked_per_split_and_scorer(
 ) -> None:
     assert cli.main(corpus_args) == 1
     out = capsys.readouterr().out
-    assert "development verifiable: 1/2 independent families" in out
-    assert "validation verifiable: 1/2 independent families" in out
-    assert "test verifiable: 0/2 independent families" in out
-    assert "test judgment: 2/2 independent families" in out
+    interval = "2 to 4 families across the 95% paired SD interval"
+    assert (
+        f"development verifiable: 1/2 independent families, power 0.00 of 0.80, underpowered by 1 family; {interval}"
+        in out
+    )
+    assert "validation verifiable: 1/2 independent families, power 0.00 of 0.80, underpowered by 1 family" in out
+    assert "test verifiable: 0/2 independent families, power 0.00 of 0.80, underpowered by 2 families" in out
+    assert f"test judgment: 2/2 independent families, power 1.00 of 0.80; {interval}" in out
+
+
+def test_spread_interval_names_its_exact_confidence_level(
+    repo: Path, corpus_args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = repo / "targets" / "development-verifiable.json"
+    report = json.loads(path.read_text())
+    report["sizing"]["alpha"] = 0.025
+    path.write_text(json.dumps(report))
+    assert cli.main(corpus_args) == 1
+    assert (
+        "development verifiable: 1/2 independent families, power 0.00 of 0.80, underpowered by 1 family; "
+        "2 to 8 families across the 97.5% paired SD interval" in capsys.readouterr().out
+    )
+
+
+def test_published_corpus_sizing_is_reproduced_with_its_spread_sensitivity() -> None:
+    verifiable = PilotSizing(0.40, 0.05, 0.05, 0.80, 0.163, 5, 4)
+    judgment = PilotSizing(0.40, 0.05, 0.05, 0.80, 0.294, 5, 8)
+    assert corpus_power(verifiable, 4).families_at_sd_bounds == (3, 17)
+    assert corpus_power(judgment, 8).families_at_sd_bounds == (5, 48)
+    assert corpus_power(verifiable, 4).power == pytest.approx(0.806, abs=5e-4)
+    assert corpus_power(judgment, 8).power == pytest.approx(0.822, abs=5e-4)
+    retired = corpus_power(judgment, 7)
+    assert retired.families_short == 1
+    assert retired.power == pytest.approx(0.747, abs=5e-4)
+
+
+def test_sizing_report_must_reproduce_its_family_target(
+    repo: Path, corpus_args: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = repo / "targets" / "test-judgment.json"
+    report = json.loads(path.read_text())
+    report["sizing"]["families_required"] = 3
+    path.write_text(json.dumps(report))
+    assert cli.main(corpus_args) == 2
+    assert "the pilot's family target does not match its sizing inputs" in capsys.readouterr().err
 
 
 def test_frozen_corpus_targets_can_all_be_met(
@@ -236,7 +287,18 @@ def test_frozen_corpus_targets_can_all_be_met(
 
 
 @pytest.mark.parametrize(
-    "change", ["missing", "wrong split", "unknown target", "over limit", "confirmation", "bad schema", "assumed spread"]
+    "change",
+    [
+        "missing",
+        "wrong split",
+        "unknown target",
+        "over limit",
+        "confirmation",
+        "bad schema",
+        "assumed spread",
+        "no effect",
+        "margin above effect",
+    ],
 )
 def test_unusable_sizing_reports_fail_the_corpus_check(
     repo: Path, corpus_args: list[str], capsys: pytest.CaptureFixture[str], change: str
@@ -259,6 +321,10 @@ def test_unusable_sizing_reports_fail_the_corpus_check(
                 report["schema_version"] = True
             case "assumed spread":
                 report["observed_paired_sd"] = 0
+            case "no effect":
+                del report["sizing"]["target_effect"]
+            case "margin above effect":
+                report["sizing"]["minimum_effect"] = 0.96
         path.write_text(json.dumps(report))
     assert cli.main(corpus_args) == 2
     assert "need a development-verifiable pilot report with a usable family target" in capsys.readouterr().err
@@ -754,3 +820,21 @@ def test_only_one_competing_confirmation_can_reserve_a_holdout(repo: Path) -> No
         results = list(pool.map(lambda _: reserve(), range(2)))
     assert results.count("reserved") == 1
     assert any("holdout already used" in result for result in results)
+
+
+class _WithoutScipy(MetaPathFinder):
+    def find_spec(self, fullname: str, path: object, target: object = None) -> None:
+        if fullname == "scipy":
+            raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+
+
+def test_corpus_power_needs_the_comparison_extra(
+    corpus_args: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in [name for name in sys.modules if name in ("forge.comparison", "scipy") or name.startswith("scipy.")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [_WithoutScipy(), *sys.meta_path])
+    with pytest.raises(SystemExit) as error:
+        cli.main(corpus_args)
+    assert error.value.code == 2
+    assert "install Forge with the comparison extra to use --targets" in capsys.readouterr().err
