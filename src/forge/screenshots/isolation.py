@@ -8,7 +8,9 @@ X server or the network. Everything it starts afterwards inherits that namespace
 
 Xwayland refuses an X socket directory it does not own, and inside the user namespace
 the host's root-owned /tmp/.X11-unix belongs to nobody, so a private mount namespace
-puts a fresh tmpfs there.
+then puts a fresh tmpfs there. When the directory is missing or already ours (a CI job
+with a private /tmp), no mount is needed, which matters where mounts are refused even
+in a namespace of one's own (under a Landlock domain that handles filesystem access).
 """
 
 from __future__ import annotations
@@ -37,21 +39,25 @@ class IsolationError(RuntimeError):
 def enter_private_network(proc: Path = Path("/proc/self")) -> None:
     uid, gid = os.getuid(), os.getgid()
     try:
-        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET | os.CLONE_NEWNS)
+        # Decided before the user namespace maps every other owner to nobody.
+        foreign = X11_SOCKETS.exists() and X11_SOCKETS.stat().st_uid != uid
+        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNET | (os.CLONE_NEWNS if foreign else 0))
         (proc / "setgroups").write_text("deny", encoding="ascii")
         (proc / "uid_map").write_text(f"{uid} {uid} 1", encoding="ascii")
         (proc / "gid_map").write_text(f"{gid} {gid} 1", encoding="ascii")
         loopback_up()
-        _mount(None, Path("/"), None, MS_REC | MS_PRIVATE)
-        if not X11_SOCKETS.exists():
+        if foreign:
+            _mount(None, Path("/"), None, MS_REC | MS_PRIVATE)
+            _mount("tmpfs", X11_SOCKETS, "tmpfs", 0, "mode=1777")
+        elif not X11_SOCKETS.exists():
             X11_SOCKETS.mkdir()
             # mkdir applies the umask, which would drop the sticky and world-write bits.
             X11_SOCKETS.chmod(0o1777)
-        _mount("tmpfs", X11_SOCKETS, "tmpfs", 0, "mode=1777")
     except OSError as e:
         raise IsolationError(
             f"cannot enter a private network namespace ({e}); unprivileged user namespaces may be disabled. "
-            "Set network = 'host' in the scenario to run without it."
+            "network = 'host' in the scenario runs without it, where the desk can reach every abstract "
+            "socket on the host (a desktop's Xwayland among them): use it only on a machine with no session."
         ) from e
 
 

@@ -351,17 +351,34 @@ def test_isolation_maps_this_user_and_brings_up_loopback(tmp_path: Path, monkeyp
     monkeypatch.setattr(isolation, "loopback_up", lambda: calls.append("lo"))
     monkeypatch.setattr(isolation, "_mount", lambda *args: calls.append(("mount", args[1])))
     monkeypatch.setattr(isolation, "X11_SOCKETS", tmp_path / ".X11-unix")
+    # A private /tmp (a CI job's): the directory is made here, and nothing is mounted.
     previous = os.umask(0o022)  # the usual umask, which mkdir alone would apply
     try:
         isolation.enter_private_network(tmp_path)
     finally:
         os.umask(previous)
+    assert calls == [("unshare", os.CLONE_NEWUSER | os.CLONE_NEWNET), "lo"]
     assert (tmp_path / ".X11-unix").stat().st_mode & 0o7777 == 0o1777
-    assert calls[0] == ("unshare", os.CLONE_NEWUSER | os.CLONE_NEWNET | os.CLONE_NEWNS)
-    assert calls[1:] == ["lo", ("mount", Path("/")), ("mount", tmp_path / ".X11-unix")]
     assert (tmp_path / "setgroups").read_text(encoding="ascii") == "deny"
     assert (tmp_path / "uid_map").read_text(encoding="ascii") == f"{os.getuid()} {os.getuid()} 1"
     assert (tmp_path / "gid_map").read_text(encoding="ascii") == f"{os.getgid()} {os.getgid()} 1"
+
+    # Already ours (the next job): still no mount.
+    calls.clear()
+    isolation.enter_private_network(tmp_path)
+    assert calls == [("unshare", os.CLONE_NEWUSER | os.CLONE_NEWNET), "lo"]
+
+    # A desktop's root-owned directory: a private mount namespace puts a tmpfs over it.
+    calls.clear()
+    someone_else = (tmp_path / ".X11-unix").stat().st_uid + 1
+    monkeypatch.setattr(os, "getuid", lambda: someone_else)
+    isolation.enter_private_network(tmp_path)
+    assert calls == [
+        ("unshare", os.CLONE_NEWUSER | os.CLONE_NEWNET | os.CLONE_NEWNS),
+        "lo",
+        ("mount", Path("/")),
+        ("mount", tmp_path / ".X11-unix"),
+    ]
 
 
 def test_isolation_failure_says_how_to_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
