@@ -119,6 +119,55 @@ checkout of what you push. pre-commit hands a pre-push hook only the first ref o
 push, so push one ref at a time. Call `gates.yml` once per
 workflow run: its artifact names are per run.
 
+### README screenshots
+
+`forge screenshots run` regenerates a project's README images. It reads
+`docs/screenshots/screenshots.toml` and fetches the fixtures, each checked
+against its sha256. It runs the setup commands (build the app into
+`{cache}`, which survives between CI runs), then captures every shot on its
+own private desk. A desk is a headless sway with Xwayland. It lives in a
+fresh runtime directory and its own user, network and mount namespaces,
+with a throwaway `HOME` and ALSA null audio. Nothing it starts can reach the
+caller's screen, sockets, speakers or the network. A PNG is rewritten only
+when enough pixels changed beyond the threshold, so a rerun that looks the
+same commits nothing.
+
+```toml
+[desk]
+width = 2580
+height = 1720
+scale = 2                  # {scale}; the app applies it (GPUI_X11_SCALE_FACTOR, WINIT_X11_SCALE_FACTOR)
+
+[[fixtures]]
+url = "https://images.example.org/page-01.jpg"
+sha256 = "<64 hex digits>"
+dest = "books/Sample/01.jpg"   # under {fixtures}
+
+[[setup]]
+argv = ["cargo", "build", "--release", "--locked", "--bin", "app"]
+env = { CARGO_TARGET_DIR = "{cache}/target" }
+
+[[shots]]
+name = "hero"                  # writes docs/screenshots/hero.png
+files = [{ path = "{home}/.config/app/first-run-done" }]
+services = [{ name = "api", argv = ["{cache}/target/release/api", "--port", "{port}"], ready = { port = "{port}" } }]
+app = { argv = ["{cache}/target/release/app", "{fixtures}/books/Sample"], env = { GPUI_X11_SCALE_FACTOR = "{scale}" }, window = "App" }
+steps = [{ key = "ctrl+2" }, { type = "filmstrip" }, { click = [160, 83] }, { look = [-300, 0] }, { wait = 2 }]
+```
+
+Steps are `key`/`keys` (with `gap`), `type`, `wait`, `move`, `click`,
+`drag`, `look` (right-drag in small relative moves, for mouse-look
+cameras) and `hold`, all in output pixels. A service's `ready` waits for a
+`path`, a `port` or a `log` regex. Templates are `{repo}`, `{fixtures}`,
+`{cache}`, `{run}`, `{home}`, `{xdg}`, `{port}`, `{scale}`, `{width}` and
+`{height}`; `{{` and `}}` are literal braces. Install the extra:
+`uvx --from "forge[screenshots] @ git+https://github.com/poipoi300/forge@<sha>" forge screenshots run`.
+
+`.github/workflows/screenshots.yml` runs it after each push to the default
+branch on a self-hosted GPU runner, and commits the images that changed.
+The caller sets a cancelling `concurrency` group, so the latest merge's
+images win. Its header has the caller. Never trigger it from pull requests.
+
 ## Setup
 
 ```sh

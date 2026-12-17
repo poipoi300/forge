@@ -7,6 +7,7 @@ uv run forge run --all
 uv run forge run --prompt "build me a pomodoro timer" --name pomodoro
 uv run forge run habit-tracker --harness pi --repeat 2 --through-step 1
 uv run forge compare plan.json runs/*/*/meta/run.json
+uv run forge screenshots run --only hero
 """
 
 from __future__ import annotations
@@ -49,6 +50,25 @@ if TYPE_CHECKING:
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
+
+
+def _screenshots(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    try:
+        from forge.screenshots import run as shots
+    except ModuleNotFoundError as e:
+        if e.name != "PIL":
+            raise
+        parser.error("install Forge with the screenshots extra to use this command")
+    from forge.screenshots.scenario import DEFAULT_CONFIG, ScenarioError, load, select
+
+    root = args.repo.resolve()
+    try:
+        scenario = select(load(root / (args.config or DEFAULT_CONFIG), root), args.only)
+        code: int = shots.run(scenario, force=args.force, keep_run=args.keep_run)
+        return code
+    except (ScenarioError, shots.fixtures.FixtureError, shots.isolation.IsolationError) as e:
+        print(f"error: {terminal_text(str(e))}", file=sys.stderr)
+        return 2
 
 
 def _report(run: RunResult) -> None:
@@ -371,7 +391,22 @@ def main(argv: list[str] | None = None) -> int:
     confirm.add_argument("--agent-env", action="append", default=[], metavar="NAME", help="pass one host variable")
     confirm.set_defaults(through_step=None)
 
+    screenshots = sub.add_parser("screenshots", help="regenerate README screenshots in a private headless desktop")
+    screenshot_commands = screenshots.add_subparsers(dest="screenshots_command", required=True)
+    shoot = screenshot_commands.add_parser("run", help="capture every shot and rewrite the images that changed")
+    shoot.add_argument("--repo", type=Path, default=Path(), help="project root (default: current directory)")
+    shoot.add_argument(
+        "--config", type=Path, help="scenario, relative to --repo (default: docs/screenshots/screenshots.toml)"
+    )
+    shoot.add_argument(
+        "--only", action="append", default=[], metavar="NAME", help="capture only this shot (repeatable)"
+    )
+    shoot.add_argument("--force", action="store_true", help="rewrite images even when they look unchanged")
+    shoot.add_argument("--keep-run", action="store_true", help="keep logs and captures after a successful run")
+
     args = parser.parse_args(argv)
+    if args.command == "screenshots":
+        return _screenshots(args, screenshots)
     if args.command == "compare":
         try:
             from forge.comparison import compare

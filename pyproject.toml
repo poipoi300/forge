@@ -12,6 +12,7 @@ dependencies = [
 
 [project.optional-dependencies]
 comparison = ["scipy>=1.16"]
+screenshots = ["pillow>=12.0"]
 
 [project.scripts]
 forge = "forge.cli:main"
@@ -30,6 +31,7 @@ module-name = "forge"
 [dependency-groups]
 dev = [
     "forge[comparison]",
+    "forge[screenshots]",
     "pytest>=9.1",
     "coverage>=7.6",
     "diff-cover>=9.2",
