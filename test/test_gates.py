@@ -582,3 +582,24 @@ def test_unix_scanner_install_extracts_only_gitleaks(tmp_path: Path) -> None:
     assert run.curl_urls == [gitleaks_url, osv_url]
     assert len(run.uv_calls) == 1
     assert run.github_path.read_text(encoding="utf-8").splitlines() == [str(run.bin_dir)]
+
+
+def test_screenshots_workflow_pins_actions_and_never_runs_on_pull_requests() -> None:
+    workflow = load_workflow("screenshots.yml")
+    assert set(workflow["on"]) == {"workflow_call"}
+    assert workflow["permissions"] == {"contents": "read"}
+    (job,) = workflow["jobs"].values()
+    assert job["permissions"] == {"contents": "write"}
+    for step in job["steps"]:
+        action = step.get("uses")
+        if action:
+            revision = action.partition("@")[2]
+            assert len(revision) == 40 and all(c in "0123456789abcdef" for c in revision), action
+        if action and action.startswith("actions/checkout@"):
+            assert step["with"]["persist-credentials"] == "false"
+        # Inputs reach scripts only through the environment, never by template expansion.
+        assert "inputs." not in step.get("run", "")
+    push = next(s for s in job["steps"] if s.get("name") == "Commit changed screenshots to the default branch")
+    assert "default_branch" in push["if"]
+    header = (REPO_ROOT / ".github" / "workflows" / "screenshots.yml").read_text(encoding="utf-8")
+    assert "Never call it from pull_request" in header
