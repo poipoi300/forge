@@ -1,5 +1,6 @@
 """Screenshot scenarios parse strictly and expand templates exactly."""
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -113,6 +114,10 @@ def test_templates_expand_and_escape_braces() -> None:
     assert template_keys("{a} {{b}} {c}") == {"a", "c"}
     with pytest.raises(ScenarioError, match=r"unknown template \{nope\}"):
         expand("{nope}", {})
+    # A lone brace used to pass through unchanged while '}}' collapsed, silently breaking JSON.
+    with pytest.raises(ScenarioError, match=r"lone '\}'"):
+        expand('{{"a": {{"b": 1}}}', {})
+    assert expand("^up in {run}$", {"run": "/t/shot+1"}, re.escape) == "^up in /t/shot\\+1$"
 
 
 @pytest.mark.parametrize(
@@ -121,8 +126,36 @@ def test_templates_expand_and_escape_braces() -> None:
         ({"shots": []}, "missing \\[desk\\]"),
         (scenario(shots=[]), "no \\[\\[shots\\]\\]"),
         (scenario(extra=1), "unknown key\\(s\\) extra"),
-        (scenario(output_dir="/abs"), "output_dir: must be a relative path"),
-        (scenario(output_dir="../up"), "output_dir: must be a relative path"),
+        (scenario(output_dir="/abs"), "output_dir: must name a directory inside the repository"),
+        (scenario(output_dir="../up"), "output_dir: must name a directory inside the repository"),
+        # The workflow commits what lands in output_dir: never the whole checkout.
+        (scenario(output_dir="."), "output_dir: must name a directory inside the repository, not its root"),
+        (scenario(output_dir=""), "output_dir: must name a directory inside the repository, not its root"),
+        (scenario(shots=[{"name": "a", "app": {"argv": ["{"]}}]), "lone '\\{' in '\\{'; write '\\{\\{'"),
+        (
+            scenario(shots=[{"name": "a", "app": {"argv": ["a"]}, "files": [{"path": "p", "content": '{"a": 1}}'}]}]),
+            "lone '\\{'",
+        ),
+        (
+            scenario(shots=[{"name": "a", "app": {"argv": ["a"]}, "services": [{"name": "app", "argv": ["s"]}]}]),
+            "other than 'app' and 'sway'",
+        ),
+        (
+            scenario(shots=[{"name": "a", "app": {"argv": ["a"]}, "services": [{"name": "../x", "argv": ["s"]}]}]),
+            "services\\[0\\].name: use lowercase",
+        ),
+        (
+            scenario(
+                shots=[
+                    {
+                        "name": "a",
+                        "app": {"argv": ["a"]},
+                        "services": [{"name": "s", "argv": ["s"]}, {"name": "s", "argv": ["t"]}],
+                    }
+                ]
+            ),
+            "another service is already named 's'",
+        ),
         (scenario(network="none"), "network: expected"),
         (scenario(format="gif"), "format: expected"),
         (scenario(quality=0), "quality: expected 1-100"),

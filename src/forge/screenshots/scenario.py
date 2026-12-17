@@ -3,14 +3,14 @@
 A scenario names fixtures to download, setup commands to build the app, and shots.
 Each shot starts its services and app on a fresh private desk, replays input steps,
 and captures the output. Strings may use templates such as ``{repo}`` and ``{port}``;
-``{{`` and ``}}`` stand for literal braces.
+``{{`` and ``}}`` stand for literal braces, and a lone brace is an error.
 """
 
 from __future__ import annotations
 
 import re
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
@@ -22,7 +22,7 @@ SETUP_KEYS = frozenset({"repo", "fixtures", "cache"})
 # Known once a shot's desk is up.
 SHOT_KEYS = SETUP_KEYS | {"run", "home", "xdg", "port", "scale", "width", "height"}
 
-_TEMPLATE = re.compile(r"\{\{|\}\}|\{([a-z_]*)\}")
+_TEMPLATE = re.compile(r"\{\{|\}\}|\{([a-z_]*)\}|[{}]")
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -31,19 +31,38 @@ class ScenarioError(ValueError):
     """The scenario file is malformed; the message names the offending entry."""
 
 
+# Services may not take the names of the processes every desk starts itself.
+RESERVED_SERVICE_NAMES = frozenset({"app", "sway"})
+
+
+def _lone_brace(token: str, text: str) -> ScenarioError:
+    return ScenarioError(f"lone {token!r} in {text!r}; write {token * 2!r} for a literal brace")
+
+
 def template_keys(text: str) -> set[str]:
-    return {m.group(1) for m in _TEMPLATE.finditer(text) if m.group(0) not in ("{{", "}}")}
+    keys = set()
+    for match in _TEMPLATE.finditer(text):
+        token = match.group(0)
+        if token in ("{", "}"):
+            raise _lone_brace(token, text)
+        if token not in ("{{", "}}"):
+            keys.add(match.group(1))
+    return keys
 
 
-def expand(text: str, values: Mapping[str, str]) -> str:
+def expand(text: str, values: Mapping[str, str], quote: Callable[[str], str] = str) -> str:
+    """Fill in `text`'s templates; `quote` escapes each value (re.escape for a regex)."""
+
     def substitute(match: re.Match[str]) -> str:
         token = match.group(0)
         if token in ("{{", "}}"):
             return token[0]
+        if token in ("{", "}"):
+            raise _lone_brace(token, text)
         key = match.group(1)
         if key not in values:
             raise ScenarioError(f"unknown template {token} in {text!r}")
-        return values[key]
+        return quote(values[key])
 
     return _TEMPLATE.sub(substitute, text)
 
@@ -293,13 +312,14 @@ def _ready(table: _Table) -> Ready:
         raise ScenarioError(f"{table.where}: give exactly one of path, port or log")
     kind = kinds[0]
     value = str(table._get(kind, (int, str), _REQUIRED)) if kind == "port" else table.text(kind)
-    if kind == "log":
-        try:
-            re.compile(value)
-        except re.error as e:
-            raise ScenarioError(f"{table.where}.log: {e}") from e
     ready = Ready(kind, value, table.number("timeout", 60.0))
     _check_templates(table.where, [ready.value], SHOT_KEYS)
+    if kind == "log":
+        try:
+            # Template values are matched literally, so any stand-in shows whether the pattern compiles.
+            re.compile(expand(value, dict.fromkeys(SHOT_KEYS, "x"), re.escape))
+        except re.error as e:
+            raise ScenarioError(f"{table.where}.log: {e}") from e
     table.done()
     return ready
 
@@ -371,9 +391,15 @@ def _shot(table: _Table, desk: DeskSpec) -> Shot:
         _check_templates(entry.where, [seed.path, seed.content], SHOT_KEYS)
         entry.done()
         files.append(seed)
-    services = []
+    services: list[Service] = []
     for entry in table.tables("services"):
         service_name = entry.text("name", _REQUIRED)
+        if not _NAME.fullmatch(service_name) or service_name in RESERVED_SERVICE_NAMES:
+            raise ScenarioError(
+                f"{entry.where}.name: use lowercase letters, digits, '-' and '_', other than 'app' and 'sway'"
+            )
+        if any(service.name == service_name for service in services):
+            raise ScenarioError(f"{entry.where}.name: another service is already named {service_name!r}")
         ready_table = entry.table("ready")
         services.append(Service(service_name, _command(entry, SHOT_KEYS), _ready(ready_table) if ready_table else None))
         entry.done()
@@ -411,8 +437,8 @@ def _fixture(table: _Table) -> Fixture:
 def parse(data: Mapping[str, Any], root: Path) -> Scenario:
     top = _Table(dict(data), "scenario")
     output = Path(top.text("output_dir", "docs/screenshots"))
-    if output.is_absolute() or ".." in output.parts:
-        raise ScenarioError("scenario.output_dir: must be a relative path inside the repository")
+    if output.is_absolute() or ".." in output.parts or not output.parts:
+        raise ScenarioError("scenario.output_dir: must name a directory inside the repository, not its root")
     network = top.text("network", "isolated")
     if network not in ("isolated", "host"):
         raise ScenarioError("scenario.network: expected 'isolated' or 'host'")
