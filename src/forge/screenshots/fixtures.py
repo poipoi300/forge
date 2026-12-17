@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import tempfile
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -39,8 +40,10 @@ def fetch(fixture: Fixture, cache: Path, opener: Opener = _open) -> Path:
     blob: Path = cache / fixture.sha256
     if blob.exists() and _digest(blob) == fixture.sha256:
         return blob
-    partial = cache / f".{fixture.sha256}.part"
     request = urllib.request.Request(fixture.url, headers={"User-Agent": USER_AGENT})
+    # A name of its own, so runs sharing the cache never write into each other's download.
+    with tempfile.NamedTemporaryFile(dir=cache, prefix=f".{fixture.sha256}.", suffix=".part", delete=False) as out:
+        partial = Path(out.name)
     try:
         with opener(request) as response, partial.open("wb") as out:
             shutil.copyfileobj(response, out)

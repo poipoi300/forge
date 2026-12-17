@@ -43,7 +43,10 @@ def enter_private_network(proc: Path = Path("/proc/self")) -> None:
         (proc / "gid_map").write_text(f"{gid} {gid} 1", encoding="ascii")
         loopback_up()
         _mount(None, Path("/"), None, MS_REC | MS_PRIVATE)
-        X11_SOCKETS.mkdir(mode=0o1777, exist_ok=True)
+        if not X11_SOCKETS.exists():
+            X11_SOCKETS.mkdir()
+            # mkdir applies the umask, which would drop the sticky and world-write bits.
+            X11_SOCKETS.chmod(0o1777)
         _mount("tmpfs", X11_SOCKETS, "tmpfs", 0, "mode=1777")
     except OSError as e:
         raise IsolationError(

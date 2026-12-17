@@ -1,7 +1,8 @@
 """A private headless desktop for one shot.
 
-Every desk is its own sway with Xwayland in a fresh XDG_RUNTIME_DIR. Nothing it starts
-inherits the caller's WAYLAND_DISPLAY, DISPLAY or compositor sockets, apps get a
+Every desk is its own sway with Xwayland in a fresh XDG_RUNTIME_DIR. Desk processes get
+only an allowlisted slice of the caller's environment, so no session socket address
+(display, compositor, D-Bus, SSH or GPG agent, audio) reaches them; apps get a
 throwaway HOME, audio goes to an ALSA null device, and every process it started is
 killed when the desk closes. Coordinates in input steps are output pixels.
 """
@@ -24,15 +25,17 @@ from types import TracebackType
 
 from forge.screenshots.scenario import Click, Drag, Key, Look, Move, Ready, Step, Type, Wait
 
-# The caller's session: never let a desk process find it.
-SESSION_VARIABLES = (
-    "WAYLAND_DISPLAY",
-    "DISPLAY",
-    "NIRI_SOCKET",
-    "SWAYSOCK",
-    "PULSE_SERVER",
-    "HYPRLAND_INSTANCE_SIGNATURE",
+# The only caller variables a desk process sees: locale, terminal, identity, GPU driver
+# selection, and the CI runner's process tracking, which lets it reap a cancelled job's
+# desk. Anything else could name a session socket (D-Bus, SSH agent, compositor, audio).
+INHERITED_VARIABLES = frozenset(
+    {"PATH", "LANG", "LANGUAGE", "TERM", "TZ", "USER", "LOGNAME", "SHELL", "RUNNER_TRACKING_ID", "DRI_PRIME"}
 )
+INHERITED_PREFIXES = ("LC_", "__NV_", "__GLX_", "VK_", "MESA_", "LIBGL_", "WGPU_", "CUDA_")
+# Session buses an app may reach; inside the desk only the desk's own runtime dir is allowed.
+BUS_VARIABLES = (b"DBUS_SESSION_BUS_ADDRESS", b"DBUS_SYSTEM_BUS_ADDRESS")
+# Paths go unquoted into the sway config and its exec line.
+_PLAIN_PATH = re.compile(r"[A-Za-z0-9._/+-]+")
 # Each desk process may write at most 1 GiB to any one file (ulimit -f counts 1 KiB blocks).
 FILE_SIZE_LIMIT_BLOCKS = 1048576
 # Unix socket paths hold at most 107 bytes; leave room for the socket names.
@@ -42,6 +45,10 @@ PORTS_VARIABLE = "FORGE_SCREENSHOTS_PORTS"
 NULL_ALSA = "pcm.!default { type null }\nctl.!default { type hw card 0 }\n"
 
 Sleep = Callable[[float], None]
+
+
+def inherited_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    return {k: v for k, v in environ.items() if k in INHERITED_VARIABLES or k.startswith(INHERITED_PREFIXES)}
 
 
 class DeskError(RuntimeError):
@@ -162,7 +169,6 @@ class Desk:
         self.home = run_dir / "home"
         self.logs = run_dir / "logs"
         self.processes: list[tuple[str, subprocess.Popen[bytes]]] = []
-        self.programs: dict[int, str] = {}
         self.xdg = Path()
         self.wayland = ""
         self.display = ""
@@ -182,6 +188,8 @@ class Desk:
         self.close()
 
     def _start(self) -> None:
+        if not _PLAIN_PATH.fullmatch(str(self.run_dir)):
+            raise DeskError(f"run directory {self.run_dir} has characters sway cannot take; set TMPDIR=/tmp")
         self.home.mkdir(parents=True)
         self.logs.mkdir()
         self.xdg = Path(tempfile.mkdtemp(prefix="forge-desk-"))
@@ -193,7 +201,7 @@ class Desk:
         display_file = self.run_dir / "display"
         config = self.run_dir / "sway.conf"
         config.write_text(sway_config(self.width, self.height, display_file), encoding="utf-8")
-        env = {k: v for k, v in os.environ.items() if k not in SESSION_VARIABLES}
+        env = inherited_environment(os.environ)
         env.update(
             XDG_RUNTIME_DIR=str(self.xdg),
             WLR_BACKENDS="headless",
@@ -210,7 +218,7 @@ class Desk:
             display = display_file.read_text(encoding="utf-8").strip() if display_file.exists() else ""
             if sockets and ipc and display:
                 break
-            if sway.poll() is not None or time.monotonic() > deadline:
+            if exit_status(sway) is not None or time.monotonic() > deadline:
                 raise DeskError(f"sway did not start:\n{self.log_tail('sway')}")
             self.sleep(0.1)
         self.wayland = sockets[0]
@@ -237,6 +245,8 @@ class Desk:
     def spawn(
         self, name: str, argv: Sequence[str], env: Mapping[str, str], cwd: Path | None = None
     ) -> subprocess.Popen[bytes]:
+        if any(name == known for known, _ in self.processes):
+            raise DeskError(f"two desk processes are both named {name!r}")
         log = (self.logs / f"{name}.log").open("wb")
         try:
             process = subprocess.Popen(
@@ -251,11 +261,10 @@ class Desk:
         finally:
             log.close()
         self.processes.append((name, process))
-        self.programs[process.pid] = argv[0]
         return process
 
     def verify(self, process: subprocess.Popen[bytes]) -> None:
-        """Refuse to go on if a process could reach a runtime directory other than the desk's."""
+        """Refuse to go on if a process could reach a runtime directory or bus other than the desk's."""
         raw = self._environment_after_exec(process)
         env = dict(entry.split(b"=", 1) for entry in raw.split(b"\0") if b"=" in entry)
         if env.get(b"XDG_RUNTIME_DIR") != str(self.xdg).encode():
@@ -264,29 +273,33 @@ class Desk:
         for key, value in ((b"WAYLAND_DISPLAY", self.wayland), (b"DISPLAY", self.display)):
             if key in env and env[key] != value.encode():
                 raise DeskError(f"pid {process.pid} has {key.decode()}={env[key].decode()!r}, not the desk's")
+        for key in BUS_VARIABLES:
+            if key in env and f"={self.xdg}/".encode() not in env[key]:
+                raise DeskError(f"pid {process.pid} has {key.decode()}={env[key].decode()!r} outside the desk")
 
     def _environment_after_exec(self, process: subprocess.Popen[bytes], timeout: float = 5.0) -> bytes:
-        """The process's environment once it runs the program the desk started.
+        """The process's environment once it has left the forked copy of this one.
 
-        Popen can return before the child has exec'd, and until then /proc shows the
-        parent's environment, so wait for the command line to name the program first.
+        Until the child's first exec, /proc shows this process's own environment, and while
+        an exec is under way it can read as empty or be unreadable. The command line changes
+        at the first exec, so read it before the environment; later execs (the sh wrapper,
+        env, an interpreter) keep the environment the desk passed.
         """
-        program = self.programs.get(process.pid, "").encode()
+        own = Path("/proc/self/cmdline").read_bytes()
         proc = Path(f"/proc/{process.pid}")
         deadline = time.monotonic() + timeout
         while True:
-            try:
-                started = proc.joinpath("cmdline").read_bytes().split(b"\0", 1)[0] == program
-                if started:
-                    return proc.joinpath("environ").read_bytes()
-            except OSError as e:
-                raise DeskError(f"cannot read the environment of pid {process.pid}: {e.strerror}") from e
-            if process.poll() is not None:
-                raise DeskError(
-                    f"{program.decode()!r} exited with {process.returncode} before its environment was checked"
-                )
+            with contextlib.suppress(PermissionError, ProcessLookupError, FileNotFoundError):
+                command = proc.joinpath("cmdline").read_bytes()
+                if command and command != own:
+                    raw = proc.joinpath("environ").read_bytes()
+                    if raw:
+                        return raw
+            status = exit_status(process)
+            if status is not None:
+                raise DeskError(f"pid {process.pid} exited with {status} before its environment was checked")
             if time.monotonic() > deadline:
-                raise DeskError(f"pid {process.pid} did not start {program.decode()!r}")
+                raise DeskError(f"cannot read the environment of pid {process.pid}")
             time.sleep(0.01)
 
     def wait_ready(self, name: str, process: subprocess.Popen[bytes], ready: Ready, value: str) -> None:
@@ -304,8 +317,9 @@ class Desk:
                 done = re.search(value, log.read_text(encoding="utf-8", errors="replace")) is not None
             if done:
                 return
-            if process.poll() is not None:
-                raise DeskError(f"{name} exited with {process.returncode} before it was ready:\n{self.log_tail(name)}")
+            status = exit_status(process)
+            if status is not None:
+                raise DeskError(f"{name} exited with {status} before it was ready:\n{self.log_tail(name)}")
             if time.monotonic() > deadline:
                 raise DeskError(f"{name} was not ready ({ready.kind} {value}) after {ready.timeout:g}s")
             self.sleep(0.2)
@@ -319,8 +333,9 @@ class Desk:
         while True:
             if any(title in name for name in window_titles(json.loads(self.swaymsg("-t", "get_tree")))):
                 return
-            if process.poll() is not None:
-                raise DeskError(f"the app exited with {process.returncode} before showing {title!r}")
+            status = exit_status(process)
+            if status is not None:
+                raise DeskError(f"the app exited with {status} before showing {title!r}")
             if time.monotonic() > deadline:
                 raise DeskError(f"no window titled {title!r} after {timeout:g}s")
             self.sleep(0.5)
@@ -343,23 +358,35 @@ class Desk:
         return path.read_text(encoding="utf-8", errors="replace")[-limit:]
 
     def close(self) -> None:
+        # Leaders are reaped only after their groups are killed: an unreaped leader keeps its
+        # process group id from being reused, so killpg can only reach what the desk started.
         for _, process in reversed(self.processes):
             _signal_group(process, signal.SIGTERM)
         deadline = time.monotonic() + 5
-        for _, process in self.processes:
-            try:
-                process.wait(max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                _signal_group(process, signal.SIGKILL)
-                process.wait()
-        # Children that outlived their group leader still belong to its group.
+        while time.monotonic() < deadline and any(exit_status(p) is None for _, p in self.processes):
+            time.sleep(0.05)
+        # Also reaches children that outlived their group leader.
         for _, process in self.processes:
             _signal_group(process, signal.SIGKILL)
+        for _, process in self.processes:
+            process.wait()
         self.processes.clear()
         if self.xdg != Path():
             shutil.rmtree(self.xdg, ignore_errors=True)
 
 
+def exit_status(process: subprocess.Popen[bytes]) -> int | None:
+    """The process's exit code (negative for a signal) without reaping it, or None while it runs."""
+    if process.returncode is not None:
+        return process.returncode
+    info = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    if info is None or info.si_pid == 0:
+        return None
+    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+
+
 def _signal_group(process: subprocess.Popen[bytes], sig: signal.Signals) -> None:
+    if process.returncode is not None:
+        return
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(process.pid, sig)

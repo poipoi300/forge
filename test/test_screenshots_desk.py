@@ -70,6 +70,10 @@ def fake_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-user")
     monkeypatch.setenv("DISPLAY", ":0")
     monkeypatch.setenv("NIRI_SOCKET", "/run/user/1000/niri.sock")
+    monkeypatch.setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/run/user/1000/ssh-agent.sock")
+    # The stand-in tools read their settings from FAKE_* variables, which the desk must pass on.
+    monkeypatch.setattr(desk_module, "INHERITED_PREFIXES", (*desk_module.INHERITED_PREFIXES, "FAKE_"))
     return tmp_path
 
 
@@ -97,7 +101,9 @@ def test_the_desk_hides_the_session_and_cleans_up(fake_tools: Path) -> None:
         assert env["HOME"] == str(d.home)
         assert env["WLR_RENDERER"] == "pixman"
         assert env["SWAYSOCK"].startswith(str(d.xdg))
-        assert "NIRI_SOCKET" not in env
+        for variable in ("NIRI_SOCKET", "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK"):
+            assert variable not in env
+        assert env["PATH"] == os.environ["PATH"]
         assert env["EXTRA"] == "1"
         assert Path(env["ALSA_CONFIG_PATH"]).read_text(encoding="utf-8").startswith("pcm.!default { type null }")
         app = sleeper(d, "app")
@@ -122,13 +128,48 @@ def test_verify_refuses_processes_outside_the_desk(desk: Desk) -> None:
     wrong_wayland = sleeper(desk, "wl", {"WAYLAND_DISPLAY": "wayland-user"})
     with pytest.raises(DeskError, match="WAYLAND_DISPLAY='wayland-user'"):
         desk.verify(wrong_wayland)
-    quick = desk.spawn("quick", ["no-such-program-anywhere"], desk.app_env({}))
-    with pytest.raises(DeskError, match="'no-such-program-anywhere' exited with 127"):
-        desk.verify(quick)
+    session_bus = sleeper(desk, "bus", {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"})
+    with pytest.raises(DeskError, match="DBUS_SESSION_BUS_ADDRESS='unix:path=/run/user/1000/bus' outside the desk"):
+        desk.verify(session_bus)
+    desk.verify(sleeper(desk, "own-bus", {"DBUS_SESSION_BUS_ADDRESS": f"unix:path={desk.xdg}/bus"}))
     gone = subprocess.Popen(["true"])
     gone.wait()
-    with pytest.raises(DeskError, match="cannot read the environment"):
+    with pytest.raises(DeskError, match="exited with 0 before its environment was checked"):
         desk.verify(gone)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["env", "sleep", "60"],
+        ["bash", "-c", "sleep 60; true"],
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+    ],
+)
+def test_verify_accepts_apps_started_through_wrappers(desk: Desk, argv: list[str]) -> None:
+    # The program the process ends up running need not be the one the desk started.
+    for attempt in range(20):
+        desk.verify(desk.spawn(f"wrapped-{attempt}", argv, desk.app_env({})))
+
+
+def test_exit_status_leaves_the_process_unreaped(desk: Desk) -> None:
+    quick = desk.spawn("quick", ["no-such-program-anywhere"], desk.app_env({}))
+    while desk_module.exit_status(quick) is None:
+        pass
+    assert desk_module.exit_status(quick) == 127
+    # Still a zombie: its pid and process group id cannot be reused until close() reaps it.
+    assert quick.returncode is None
+    assert Path(f"/proc/{quick.pid}").exists()
+    killed = sleeper(desk, "killed")
+    os.kill(killed.pid, 9)
+    while desk_module.exit_status(killed) is None:
+        pass
+    assert desk_module.exit_status(killed) == -9
+
+
+def test_run_directories_sway_cannot_take_are_refused(fake_tools: Path) -> None:
+    with pytest.raises(DeskError, match="set TMPDIR=/tmp"), Desk(fake_tools / "my run", 8, 6):
+        pass
 
 
 def test_sway_failure_reports_its_log(fake_tools: Path, monkeypatch: pytest.MonkeyPatch) -> None:
