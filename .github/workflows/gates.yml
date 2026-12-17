@@ -212,7 +212,13 @@ jobs:
           curl -fsSLo "$archive" "https://github.com/gitleaks/gitleaks/releases/download/v$gitleaks_version/$archive"
           verify "$leak_sha" "$archive"
           if [[ -n $ext ]]; then
-            unzip -oq "$archive" "gitleaks$ext" -d "$UV_TOOL_BIN_DIR"
+            uv run --no-project --python 3.12 python -I - "$archive" "gitleaks$ext" <<'PY'
+          import shutil, sys, zipfile
+          archive, member = sys.argv[1:3]
+          with zipfile.ZipFile(archive) as zf, zf.open(member) as src, open(member, "wb") as dst:
+              shutil.copyfileobj(src, dst)
+          PY
+            install -m 755 "gitleaks$ext" "$UV_TOOL_BIN_DIR/gitleaks$ext"
           else
             tar -xzf "$archive" -C "$UV_TOOL_BIN_DIR" gitleaks
           fi
