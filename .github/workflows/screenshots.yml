@@ -21,8 +21,11 @@
 #         forge-ref: <the same forge commit SHA>
 #
 # The job runs on a self-hosted runner with a GPU (forge's `forge screenshots run`
-# starts the app in a private headless compositor). Never call it from pull_request
-# or pull_request_target: a PR could then run its own code on that machine.
+# starts the app in a private headless compositor). It refuses every event except push
+# and workflow_dispatch: from pull_request or pull_request_target, a PR could run its own
+# code on that machine. On a public repository, also set the fork pull request approval
+# policy to all external contributors before registering the runner, so a fork's own
+# workflow cannot target it either.
 name: forge screenshots
 
 on:
@@ -46,67 +49,78 @@ permissions:
 
 jobs:
   screenshots:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 90
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-          ref: ${{ github.sha }}
-
-      - name: Capture the screenshots
+      - name: Check the forge ref
         env:
           FORGE_REF: ${{ inputs.forge-ref }}
-          CONFIG: ${{ inputs.config }}
         run: |
           case "$FORGE_REF" in
             *[!0-9a-f]* | "") echo "::error::forge-ref must be a commit SHA"; exit 1 ;;
           esac
           [ "${#FORGE_REF}" -eq 40 ] || { echo "::error::forge-ref must be a full 40-character SHA"; exit 1; }
-          uvx --from "forge[screenshots] @ git+https://github.com/poipoi300/forge@$FORGE_REF" \
-            forge screenshots run --config "$CONFIG"
 
-      - name: Find the output directory
-        id: output
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+          path: project
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          repository: poipoi300/forge
+          ref: ${{ inputs.forge-ref }}
+          path: forge
+
+      - name: Capture the screenshots
         env:
           CONFIG: ${{ inputs.config }}
         run: |
-          dir=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb")).get("output_dir", "docs/screenshots"))' "$CONFIG")
-          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          uv run --locked --no-dev --extra screenshots --project forge \
+            forge screenshots run --repo project --config "$CONFIG" \
+            --run-dir "$RUNNER_TEMP" --changed-list "$RUNNER_TEMP/changed-screenshots"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
         with:
-          name: screenshots
-          path: ${{ steps.output.outputs.dir }}
-          if-no-files-found: error
+          name: screenshot-run
+          path: ${{ runner.temp }}/forge-shots-*
+          if-no-files-found: ignore
 
       # Pushes made with GITHUB_TOKEN start no workflows, so this commit cannot loop.
       - name: Commit changed screenshots to the default branch
         if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        working-directory: project
         env:
-          OUTPUT_DIR: ${{ steps.output.outputs.dir }}
           BRANCH: ${{ github.event.repository.default_branch }}
           TOKEN: ${{ github.token }}
         run: |
-          git add --all -- "$OUTPUT_DIR"
+          # Exactly the images forge wrote: nothing else a build touched can reach the branch.
+          git add --pathspec-from-file="$RUNNER_TEMP/changed-screenshots" --
           if git diff --cached --quiet; then
             echo "Screenshots are unchanged."
             exit 0
           fi
-          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
-          echo "::add-mask::$auth"
-          git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --depth=1 origin "$BRANCH"
+          basic=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          # The header goes through git's environment, not its command line, which other users can read.
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          git fetch --no-tags --depth=1 origin "$BRANCH"
           if [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ]; then
             echo "::notice::$BRANCH moved past $GITHUB_SHA; the newer merge's run regenerates the screenshots."
             exit 0
           fi
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit --quiet -m "Update screenshots for ${GITHUB_SHA::7}"
-          if ! git -c "http.https://github.com/.extraheader=$auth" push origin "HEAD:refs/heads/$BRANCH"; then
+          if ! git push origin "HEAD:refs/heads/$BRANCH"; then
             # A merge landed between the check and the push: its run takes over.
-            git -c "http.https://github.com/.extraheader=$auth" fetch --no-tags --depth=1 origin "$BRANCH"
+            git fetch --no-tags --depth=1 origin "$BRANCH"
             [ "$(git rev-parse FETCH_HEAD)" != "$GITHUB_SHA" ] || exit 1
             echo "::notice::$BRANCH moved during the push; the newer merge's run regenerates the screenshots."
           fi

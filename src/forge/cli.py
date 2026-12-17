@@ -64,7 +64,13 @@ def _screenshots(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
     root = args.repo.resolve()
     try:
         scenario = select(load(root / (args.config or DEFAULT_CONFIG), root), args.only)
-        code: int = shots.run(scenario, force=args.force, keep_run=args.keep_run)
+        code: int = shots.run(
+            scenario,
+            force=args.force,
+            keep_run=args.keep_run,
+            run_root=args.run_dir,
+            changed_list=args.changed_list,
+        )
         return code
     except (ScenarioError, shots.fixtures.FixtureError, shots.isolation.IsolationError) as e:
         print(f"error: {terminal_text(str(e))}", file=sys.stderr)
@@ -403,6 +409,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     shoot.add_argument("--force", action="store_true", help="rewrite images even when they look unchanged")
     shoot.add_argument("--keep-run", action="store_true", help="keep logs and captures after a successful run")
+    shoot.add_argument(
+        "--run-dir", type=Path, help="make the run's working directory under this one (default: the temp dir)"
+    )
+    shoot.add_argument(
+        "--changed-list", type=Path, metavar="FILE", help="write the paths of the images this run wrote, one per line"
+    )
 
     args = parser.parse_args(argv)
     if args.command == "screenshots":

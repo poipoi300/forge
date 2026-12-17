@@ -3,6 +3,7 @@
 import hashlib
 import io
 import os
+import signal
 import sys
 import urllib.request
 from collections.abc import Mapping
@@ -148,7 +149,11 @@ def test_run_publishes_good_shots_and_reports_failed_ones(tmp_path: Path, monkey
 
     lines: list[str] = []
     code = shots.run(
-        two_shot_scenario(tmp_path), emit=lines.append, isolate=lambda: isolated.append(True), capture=capture
+        two_shot_scenario(tmp_path),
+        run_root=tmp_path,
+        emit=lines.append,
+        isolate=lambda: isolated.append(True),
+        capture=capture,
     )
     assert code == 1
     assert isolated == [True]
@@ -173,7 +178,14 @@ def test_run_cleans_up_and_skips_isolation_on_host_network(tmp_path: Path, monke
 
     lines: list[str] = []
     assert (
-        shots.run(two_shot_scenario(tmp_path, network="host"), emit=lines.append, isolate=refuse, capture=capture) == 1
+        shots.run(
+            two_shot_scenario(tmp_path, network="host"),
+            run_root=tmp_path,
+            emit=lines.append,
+            isolate=refuse,
+            capture=capture,
+        )
+        == 1
     )
     assert any("Traceback" in line for line in lines)
 
@@ -181,6 +193,69 @@ def test_run_cleans_up_and_skips_isolation_on_host_network(tmp_path: Path, monke
     lines.clear()
     assert shots.run(scenario, emit=lines.append, isolate=lambda: None, capture=capture) == 0
     assert lines == ["good: unchanged docs/screenshots/good.png"]
+
+
+def test_run_lists_the_images_it_wrote_and_keeps_failed_runs_where_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FORGE_SCREENSHOTS_CACHE", str(tmp_path / "cache"))
+    color = {"good": "blue", "bad": "red"}
+
+    def capture(shot: Shot, values: Mapping[str, str], run_dir: Path, output: Path) -> None:
+        png(output, color[shot.name])
+
+    runs, changed = tmp_path / "runs", tmp_path / "changed"
+    runs.mkdir()
+    scenario = two_shot_scenario(tmp_path, setup=[])
+    common: dict[str, Any] = {"emit": lambda _: None, "isolate": lambda: None, "capture": capture}
+    assert shots.run(scenario, run_root=runs, changed_list=changed, **common) == 0
+    assert changed.read_text(encoding="utf-8") == "docs/screenshots/good.png\ndocs/screenshots/bad.png\n"
+    assert list(runs.iterdir()) == []
+
+    color["bad"] = "green"
+    assert shots.run(scenario, run_root=runs, changed_list=changed, **common) == 0
+    assert changed.read_text(encoding="utf-8") == "docs/screenshots/bad.png\n"
+
+    # A committed image that is not one (a Git LFS pointer, say) fails that shot alone.
+    (tmp_path / "docs" / "screenshots" / "good.png").write_text("version https://git-lfs.github.com/spec/v1\n")
+    color["bad"] = "yellow"
+    lines: list[str] = []
+    assert shots.run(scenario, run_root=runs, changed_list=changed, **dict(common, emit=lines.append)) == 1
+    assert any(line.startswith("good: failed: cannot identify image file") for line in lines)
+    assert "bad: updated docs/screenshots/bad.png" in lines
+    assert changed.read_text(encoding="utf-8") == "docs/screenshots/bad.png\n"
+    (kept,) = runs.iterdir()
+    assert kept.name.startswith("forge-shots-")
+    assert not list((tmp_path / "docs" / "screenshots").glob(".*.tmp"))
+
+
+def test_termination_signals_still_clean_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FORGE_SCREENSHOTS_CACHE", str(tmp_path / "cache"))
+    runs = tmp_path / "runs"
+    runs.mkdir()
+
+    def capture(shot: Shot, values: Mapping[str, str], run_dir: Path, output: Path) -> None:
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(SystemExit) as stopped:
+        shots.run(
+            two_shot_scenario(tmp_path, setup=[]),
+            run_root=runs,
+            emit=lambda _: None,
+            isolate=lambda: None,
+            capture=capture,
+        )
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert list(runs.iterdir()) == []
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_a_setup_program_that_cannot_start_is_a_scenario_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FORGE_SCREENSHOTS_CACHE", str(tmp_path / "cache"))
+    scenario = two_shot_scenario(tmp_path, setup=[{"argv": ["no-such-program-anywhere"]}])
+    with pytest.raises(shots.ScenarioError, match="setup command could not start"):
+        shots.run(scenario, emit=lambda _: None, isolate=lambda: None)
 
 
 def test_failed_setup_stops_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -194,6 +269,12 @@ def test_capture_shot_runs_services_and_the_app_on_a_desk(fake_tools: Path) -> N
     root = fake_tools
     sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
     writer = [sys.executable, "-c", "import sys, time; open(sys.argv[1], 'w').close(); time.sleep(60)", "{run}/ready"]
+    announcer = [
+        sys.executable,
+        "-c",
+        "import sys, time; print('up in', sys.argv[1], flush=True); time.sleep(60)",
+        "{run}",
+    ]
     scenario = parse(
         {
             "desk": {"width": 8, "height": 6, "scale": 2},
@@ -201,7 +282,11 @@ def test_capture_shot_runs_services_and_the_app_on_a_desk(fake_tools: Path) -> N
                 {
                     "name": "hero",
                     "files": [{"path": "{home}/.config/app.json", "content": '{{"scale": {scale}}}'}],
-                    "services": [{"name": "svc", "argv": writer, "ready": {"path": "{run}/ready", "timeout": 10}}],
+                    "services": [
+                        {"name": "svc", "argv": writer, "ready": {"path": "{run}/ready", "timeout": 10}},
+                        # {run} holds a '+': matched literally, not as a regex quantifier.
+                        {"name": "logger", "argv": announcer, "ready": {"log": "^up in {run}$", "timeout": 10}},
+                    ],
                     "app": {"argv": sleeper, "env": {"S": "{scale}"}, "window": "Fake", "startup": 0},
                     "steps": [{"key": "a"}],
                     "settle": 0,
@@ -210,7 +295,7 @@ def test_capture_shot_runs_services_and_the_app_on_a_desk(fake_tools: Path) -> N
         },
         root,
     )
-    run_dir = root / "shot"
+    run_dir = root / "shot+1"
     run_dir.mkdir()
     out = root / "hero.png"
     values = {"repo": str(root), "fixtures": str(root / "f"), "cache": str(root / "c")}
@@ -243,7 +328,12 @@ def test_isolation_maps_this_user_and_brings_up_loopback(tmp_path: Path, monkeyp
     monkeypatch.setattr(isolation, "loopback_up", lambda: calls.append("lo"))
     monkeypatch.setattr(isolation, "_mount", lambda *args: calls.append(("mount", args[1])))
     monkeypatch.setattr(isolation, "X11_SOCKETS", tmp_path / ".X11-unix")
-    isolation.enter_private_network(tmp_path)
+    previous = os.umask(0o022)  # the usual umask, which mkdir alone would apply
+    try:
+        isolation.enter_private_network(tmp_path)
+    finally:
+        os.umask(previous)
+    assert (tmp_path / ".X11-unix").stat().st_mode & 0o7777 == 0o1777
     assert calls[0] == ("unshare", os.CLONE_NEWUSER | os.CLONE_NEWNET | os.CLONE_NEWNS)
     assert calls[1:] == ["lo", ("mount", Path("/")), ("mount", tmp_path / ".X11-unix")]
     assert (tmp_path / "setgroups").read_text(encoding="ascii") == "deny"
@@ -323,7 +413,10 @@ def test_cli_runs_the_scenario_and_reports_errors(
     )
     scenario, kwargs = seen[0]
     assert scenario.root == tmp_path.resolve()
-    assert kwargs == {"force": True, "keep_run": False}
+    assert kwargs == {"force": True, "keep_run": False, "run_root": None, "changed_list": None}
+    argv = ["screenshots", "run", "--repo", str(tmp_path), "--config", "shots.toml"]
+    assert cli.main([*argv, "--run-dir", "runs", "--changed-list", "changed", "--keep-run"]) == 0
+    assert seen[1][1] == {"force": False, "keep_run": True, "run_root": Path("runs"), "changed_list": Path("changed")}
     assert cli.main(["screenshots", "run", "--repo", str(tmp_path), "--config", "shots.toml", "--only", "b"]) == 2
     assert "unknown shot(s) b" in capsys.readouterr().err
 

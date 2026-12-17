@@ -127,10 +127,15 @@ against its sha256. It runs the setup commands (build the app into
 `{cache}`, which survives between CI runs), then captures every shot on its
 own private desk. A desk is a headless sway with Xwayland. It lives in a
 fresh runtime directory and its own user, network and mount namespaces,
-with a throwaway `HOME` and ALSA null audio. Nothing it starts can reach the
-caller's screen, sockets, speakers or the network. A PNG is rewritten only
-when enough pixels changed beyond the threshold, so a rerun that looks the
-same commits nothing.
+with a throwaway `HOME` and ALSA null audio. Its processes see only an
+allowlist of the caller's variables (locale, `PATH`, GPU driver selection),
+so no session socket address reaches them, and the network namespace cuts
+abstract sockets and the network. A path socket under the caller's runtime
+directory stays reachable to an app that names it itself: the harness runs
+trusted code, not a sandbox. An image is rewritten only when enough pixels
+changed beyond the threshold, so a rerun that looks the same commits
+nothing. Changing `format` writes a new file beside the old one; delete the
+old image and update the README yourself.
 
 ```toml
 format = "webp"            # png (default), webp or jpeg; lossy keeps photos under size limits
@@ -163,13 +168,20 @@ Steps are `key`/`keys` (with `gap`), `type`, `wait`, `move`, `click`,
 cameras) and `hold`, all in output pixels. A service's `ready` waits for a
 `path`, a `port` or a `log` regex. Templates are `{repo}`, `{fixtures}`,
 `{cache}`, `{run}`, `{home}`, `{xdg}`, `{port}`, `{scale}`, `{width}` and
-`{height}`; `{{` and `}}` are literal braces. Install the extra:
-`uvx --from "forge[screenshots] @ git+https://github.com/poipoi300/forge@<sha>" forge screenshots run`.
+`{height}`; `{{` and `}}` are literal braces and a lone brace is an error
+(template values in a `log` regex match literally). Run it from a forge
+checkout with `uv run --locked --extra screenshots forge screenshots run
+--repo <project>`. `--changed-list FILE` writes the paths of the images it
+wrote; `--run-dir DIR` puts the run's logs and captures, kept when a shot
+fails, under `DIR`.
 
 `.github/workflows/screenshots.yml` runs it after each push to the default
-branch on a self-hosted GPU runner, and commits the images that changed.
-The caller sets a cancelling `concurrency` group, so the latest merge's
-images win. Its header has the caller. Never trigger it from pull requests.
+branch on a self-hosted GPU runner, and commits exactly the images forge
+wrote. The caller sets a cancelling `concurrency` group, so the latest
+merge's images win. Its header has the caller. The job refuses every event
+but `push` and `workflow_dispatch`, because a pull request's code must never
+run on that machine; on a public repository, also require approval for
+every outside contributor's workflow runs before registering the runner.
 
 ## Setup
 

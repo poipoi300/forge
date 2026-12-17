@@ -48,14 +48,16 @@ def publish(capture: Path, target: Path, threshold: Threshold, encoding: Encodin
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     staged = target.with_name(f".{target.name}.tmp")
-    encode(capture, staged, encoding)
-    outcome: Outcome = "updated" if target.exists() else "new"
-    if (
-        outcome == "updated"
-        and not force
-        and changed_fraction(target, staged, threshold.pixel_tolerance) <= threshold.max_changed_fraction
-    ):
-        staged.unlink()
-        return "unchanged"
-    staged.replace(target)
-    return outcome
+    try:
+        encode(capture, staged, encoding)
+        outcome: Outcome = "updated" if target.exists() else "new"
+        if (
+            outcome == "updated"
+            and not force
+            and changed_fraction(target, staged, threshold.pixel_tolerance) <= threshold.max_changed_fraction
+        ):
+            return "unchanged"
+        staged.replace(target)
+        return outcome
+    finally:
+        staged.unlink(missing_ok=True)

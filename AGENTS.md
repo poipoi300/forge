@@ -78,8 +78,10 @@ breaking it.
    acceptance area only tightens; loosening it is a maintainer decision, not
    a side effect of a task. If a gate is genuinely wrong, stop and say so.
 2. **Letting the registry drift.** Any change to `.pre-commit-config.yaml`,
-   `.pre-commit-hooks.yaml` or `.github/workflows/` updates
-   `src/forge/gates.py` and its tests in the same commit. The test suite
+   `.pre-commit-hooks.yaml` or a gate workflow (`gates.yml`, `ci.yml`)
+   updates `src/forge/gates.py` and its tests in the same commit.
+   `screenshots.yml` runs no gate, so it stays out of the registry; its
+   test in `test/test_gates.py` pins what keeps it safe. The test suite
    enforces the mirror; a drift is a failing test, not a style issue.
 3. **Forgetting projects run this code.** Every project pins a forge commit
    and runs the hooks in `.pre-commit-hooks.yaml`, the workflow in
@@ -119,6 +121,10 @@ that passes on the first run instead of iterating against the gates.
   `.pre-commit-config.yaml` runs the same hooks on forge from this checkout.
 - `.github/workflows/gates.yml` — the reusable CI workflow projects call.
   `ci.yml` is forge's own CI, which calls it.
+- `src/forge/screenshots/` and `.github/workflows/screenshots.yml` —
+  `forge screenshots run`, which regenerates a project's README images on
+  a private headless desk, and the reusable workflow that commits them
+  after each merge.
 - `test/` — pytest suite. Tests pin behavior, including the registry↔config
   mirror.
 

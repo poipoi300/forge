@@ -599,7 +599,13 @@ def test_screenshots_workflow_pins_actions_and_never_runs_on_pull_requests() -> 
             assert step["with"]["persist-credentials"] == "false"
         # Inputs reach scripts only through the environment, never by template expansion.
         assert "inputs." not in step.get("run", "")
+    # Enforced, not only documented: a caller on pull_request would run PR code on the runner.
+    assert job["if"] == "github.event_name == 'push' || github.event_name == 'workflow_dispatch'"
     push = next(s for s in job["steps"] if s.get("name") == "Commit changed screenshots to the default branch")
     assert "default_branch" in push["if"]
-    header = (REPO_ROOT / ".github" / "workflows" / "screenshots.yml").read_text(encoding="utf-8")
-    assert "Never call it from pull_request" in header
+    # Only the images forge reports writing are staged, and the token never reaches a command line.
+    assert "--pathspec-from-file=" in push["run"]
+    assert "git add --all" not in push["run"]
+    assert "-c http" not in push["run"]
+    capture = next(s for s in job["steps"] if s.get("name") == "Capture the screenshots")
+    assert "uv run --locked" in capture["run"]
