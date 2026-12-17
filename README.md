@@ -126,11 +126,15 @@ workflow run: its artifact names are per run.
 against its sha256. It runs the setup commands (build the app into
 `{cache}`, which survives between CI runs), then captures every shot on its
 own private desk. A desk is a headless sway with Xwayland. It lives in a
-fresh runtime directory and its own user, network and mount namespaces,
-with a throwaway `HOME` and ALSA null audio. Its processes see only an
-allowlist of the caller's variables (locale, `PATH`, GPU driver selection),
-so no session socket address reaches them, and the network namespace cuts
-abstract sockets and the network. A path socket under the caller's runtime
+fresh runtime directory, with a throwaway `HOME` and `TMPDIR` and ALSA null
+audio. Its processes see only an allowlist of the caller's variables
+(locale, `PATH`, GPU driver selection), so no session socket address
+reaches them. Setup commands get the caller's environment minus its
+display, compositor, bus and audio variables. After setup, the run enters
+its own user, network and mount namespaces, which cut abstract sockets
+(such as the caller's Xwayland) and the network. `network = "host"` skips
+that step, for hosts without unprivileged user namespaces; abstract sockets
+are then reachable. A path socket under the caller's runtime
 directory stays reachable to an app that names it itself: the harness runs
 trusted code, not a sandbox. An image is rewritten only when enough pixels
 changed beyond the threshold, so a rerun that looks the same commits

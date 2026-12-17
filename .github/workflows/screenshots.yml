@@ -85,11 +85,16 @@ jobs:
             forge screenshots run --repo project --config "$CONFIG" \
             --run-dir "$RUNNER_TEMP" --changed-list "$RUNNER_TEMP/changed-screenshots"
 
+      # Logs and captures only: the run also holds fixtures and each app's HOME, and anyone
+      # who can read the repository can download an artifact.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: screenshot-run
-          path: ${{ runner.temp }}/forge-shots-*
+          path: |
+            ${{ runner.temp }}/forge-shots-*/*.png
+            ${{ runner.temp }}/forge-shots-*/shots/*/logs
+          retention-days: 7
           if-no-files-found: ignore
 
       # Pushes made with GITHUB_TOKEN start no workflows, so this commit cannot loop.
@@ -101,7 +106,7 @@ jobs:
           TOKEN: ${{ github.token }}
         run: |
           # Exactly the images forge wrote: nothing else a build touched can reach the branch.
-          git add --pathspec-from-file="$RUNNER_TEMP/changed-screenshots" --
+          git --literal-pathspecs add --pathspec-from-file="$RUNNER_TEMP/changed-screenshots" --
           if git diff --cached --quiet; then
             echo "Screenshots are unchanged."
             exit 0

@@ -258,6 +258,29 @@ def test_a_setup_program_that_cannot_start_is_a_scenario_error(tmp_path: Path, m
         shots.run(scenario, emit=lambda _: None, isolate=lambda: None)
 
 
+def test_setup_cannot_reach_the_callers_display(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DISPLAY", ":0")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-1")
+    monkeypatch.setenv("KEPT", "yes")
+    probe = [sys.executable, "-c", "import os; open('seen', 'w').write(repr(sorted(os.environ)))"]
+    shots.run_setup(
+        parse(
+            {
+                "desk": {"width": 1, "height": 1},
+                "setup": [{"argv": probe}],
+                "shots": [{"name": "a", "app": {"argv": ["a"]}}],
+            },
+            tmp_path,
+        ).setup[0],
+        {"repo": str(tmp_path)},
+        tmp_path,
+        lambda _: None,
+    )
+    seen = (tmp_path / "seen").read_text(encoding="utf-8")
+    assert "'KEPT'" in seen
+    assert "'DISPLAY'" not in seen and "'WAYLAND_DISPLAY'" not in seen
+
+
 def test_failed_setup_stops_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FORGE_SCREENSHOTS_CACHE", str(tmp_path / "cache"))
     scenario = two_shot_scenario(tmp_path, setup=[{"argv": ["false"], "cwd": "{repo}"}])

@@ -604,7 +604,7 @@ def test_screenshots_workflow_pins_actions_and_never_runs_on_pull_requests() -> 
     push = next(s for s in job["steps"] if s.get("name") == "Commit changed screenshots to the default branch")
     assert "default_branch" in push["if"]
     # Only the images forge reports writing are staged, and the token never reaches a command line.
-    assert "--pathspec-from-file=" in push["run"]
+    assert "git --literal-pathspecs add --pathspec-from-file=" in push["run"]
     assert "git add --all" not in push["run"]
     assert "-c http" not in push["run"]
     capture = next(s for s in job["steps"] if s.get("name") == "Capture the screenshots")

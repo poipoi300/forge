@@ -15,7 +15,7 @@ from pathlib import Path
 from types import FrameType
 
 from forge.screenshots import fixtures, images, isolation
-from forge.screenshots.desk import Desk, DeskError, exit_status, free_port
+from forge.screenshots.desk import TERMINATION, Desk, DeskError, exit_status, free_port, setup_environment
 from forge.screenshots.scenario import Command, Scenario, ScenarioError, Shot, expand
 
 Print = Callable[[str], None]
@@ -35,7 +35,7 @@ def _scale(value: float) -> str:
 
 def run_setup(command: Command, values: Mapping[str, str], root: Path, emit: Print) -> None:
     argv = [expand(arg, values) for arg in command.argv]
-    env = dict(os.environ)
+    env = setup_environment(os.environ)
     env.update({key: expand(value, values) for key, value in command.env.items()})
     cwd = Path(expand(command.cwd, values)) if command.cwd else root
     emit(f"setup: {' '.join(argv)}")
@@ -95,16 +95,17 @@ def _start(desk: Desk, name: str, command: Command, values: Mapping[str, str]) -
 
 @contextlib.contextmanager
 def _exit_on_termination() -> Iterator[None]:
-    """Turn SIGTERM and SIGHUP into SystemExit so cleanup runs.
+    """Turn SIGINT, SIGTERM and SIGHUP into SystemExit so cleanup runs.
 
     Desk processes live in their own sessions, so a signal to the run's process group never
-    reaches them: only Desk.close can stop them. Python's default handlers exit without it.
+    reaches them: only Desk.close can stop them. Python's default handlers exit without it,
+    and a second signal must not cut Desk.close short (see desk.Termination).
     """
 
     def stop(signum: int, _frame: FrameType | None) -> None:
-        raise SystemExit(128 + signum)
+        TERMINATION.request(signum)
 
-    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         yield
     finally:

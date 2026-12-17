@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -103,9 +104,11 @@ def test_the_desk_hides_the_session_and_cleans_up(fake_tools: Path) -> None:
         assert env["SWAYSOCK"].startswith(str(d.xdg))
         for variable in ("NIRI_SOCKET", "DBUS_SESSION_BUS_ADDRESS", "SSH_AUTH_SOCK"):
             assert variable not in env
-        assert env["PATH"] == os.environ["PATH"]
+        assert env["PATH"] == desk_module.without_own_venv(os.environ)["PATH"]
+        assert env["TMPDIR"] == str(d.tmp) and d.tmp.is_dir()
         assert env["EXTRA"] == "1"
-        assert Path(env["ALSA_CONFIG_PATH"]).read_text(encoding="utf-8").startswith("pcm.!default { type null }")
+        # Null playback and no control device: an app cannot touch the real mixer either.
+        assert Path(env["ALSA_CONFIG_PATH"]).read_text(encoding="utf-8") == "pcm.!default { type null }\n"
         app = sleeper(d, "app")
         d.verify(app)
         runtime = d.xdg
@@ -165,6 +168,89 @@ def test_exit_status_leaves_the_process_unreaped(desk: Desk) -> None:
     while desk_module.exit_status(killed) is None:
         pass
     assert desk_module.exit_status(killed) == -9
+
+
+@pytest.mark.parametrize(
+    ("address", "outside"),
+    [
+        ("unix:path=/x/desk/bus", False),
+        ("unix:path=/x/desk/sub/bus;unix:path=/x/desk/bus", False),
+        ("unix:path=/run/user/1000/bus", True),
+        ("unix:path=/x/desk/bus;unix:path=/run/user/1000/bus", True),
+        ("unix:path=/x/desk/../../run/user/1000/bus", True),
+        ("unix:abstract=/tmp/dbus-x", True),
+        ("unix:path=/x/desk/bus,guid=1", True),
+        ("tcp:host=localhost,port=1", True),
+        ("unix:path=/x/desktop/bus", True),
+    ],
+)
+def test_bus_addresses_must_stay_in_the_desk(address: str, outside: bool) -> None:
+    assert desk_module.bus_outside(address, Path("/x/desk")) is outside
+
+
+def test_setup_gets_no_session_variables_and_no_forge_venv(monkeypatch: pytest.MonkeyPatch) -> None:
+    venv = Path(sys.prefix) / "bin"
+    monkeypatch.setattr(sys, "base_prefix", "/somewhere/else")
+    environ = {
+        "HOME": "/h",
+        "PATH": f"{venv}{os.pathsep}/usr/bin",
+        "VIRTUAL_ENV": sys.prefix,
+        "DISPLAY": ":0",
+        "WAYLAND_DISPLAY": "wayland-1",
+        "XDG_RUNTIME_DIR": "/run/user/1000",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+        "PULSE_SERVER": "unix:/run/user/1000/pulse/native",
+        "CARGO_HOME": "/h/.cargo",
+    }
+    assert desk_module.setup_environment(environ) == {"HOME": "/h", "PATH": "/usr/bin", "CARGO_HOME": "/h/.cargo"}
+    assert desk_module.inherited_environment(environ) == {"PATH": "/usr/bin"}
+
+
+def test_termination_waits_for_a_held_block() -> None:
+    termination = desk_module.Termination()
+    with pytest.raises(SystemExit) as stopped, termination.hold():
+        with termination.hold():
+            termination.request(15)
+        ran_on = True
+    assert ran_on
+    assert stopped.value.code == 143
+    with pytest.raises(SystemExit):
+        termination.request(1)
+    assert termination.pending is None
+
+
+def test_a_signal_during_close_still_stops_every_process(fake_tools: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from forge.screenshots import run as shots
+
+    stubborn = [
+        sys.executable,
+        "-c",
+        (
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ignoring', flush=True); "
+            "time.sleep(60)"
+        ),
+    ]
+    real_exit_status = desk_module.exit_status
+    sent: list[int] = []
+
+    def exit_status_then_signal(process: subprocess.Popen[bytes]) -> int | None:
+        # The second termination signal arrives while close() waits for its processes.
+        if not sent:
+            sent.append(signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGTERM)
+        return real_exit_status(process)
+
+    with shots._exit_on_termination():
+        d = Desk(fake_tools / "run", 8, 6, sleep=lambda _: None, stop_timeout=0.5).__enter__()
+        service = d.spawn("stubborn", stubborn, d.app_env({}))
+        d.wait_ready("stubborn", service, Ready("log", "ignoring", 10), "ignoring")
+        monkeypatch.setattr(desk_module, "exit_status", exit_status_then_signal)
+        with pytest.raises(SystemExit) as stopped:
+            d.close()
+    assert sent == [signal.SIGTERM]
+    assert stopped.value.code == 128 + signal.SIGTERM
+    assert service.returncode == -signal.SIGKILL
+    assert d.processes == []
 
 
 def test_run_directories_sway_cannot_take_are_refused(fake_tools: Path) -> None:

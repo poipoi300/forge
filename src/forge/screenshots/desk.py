@@ -17,6 +17,7 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -31,7 +32,45 @@ from forge.screenshots.scenario import Click, Drag, Key, Look, Move, Ready, Step
 INHERITED_VARIABLES = frozenset(
     {"PATH", "LANG", "LANGUAGE", "TERM", "TZ", "USER", "LOGNAME", "SHELL", "RUNNER_TRACKING_ID", "DRI_PRIME"}
 )
-INHERITED_PREFIXES = ("LC_", "__NV_", "__GLX_", "VK_", "MESA_", "LIBGL_", "WGPU_", "CUDA_")
+INHERITED_VARIABLES |= {"GBM_BACKEND"}
+INHERITED_PREFIXES = (
+    "LC_",
+    "__NV_",
+    "__GLX_",
+    "__EGL_",
+    "__GL_",
+    "__VK_",
+    "VK_",
+    "MESA_",
+    "LIBGL_",
+    "LIBVA_",
+    "WGPU_",
+    "CUDA_",
+)
+# Variables that name the caller's display, compositor, buses or audio. Setup commands run
+# outside any desk, before isolation: without these, a GUI one starts cannot open a window
+# on the caller's screen.
+SESSION_VARIABLES = frozenset(
+    {
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "XAUTHORITY",
+        "XDG_RUNTIME_DIR",
+        "NIRI_SOCKET",
+        "SWAYSOCK",
+        "I3SOCK",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "DBUS_SYSTEM_BUS_ADDRESS",
+        "SSH_AUTH_SOCK",
+        "GPG_AGENT_INFO",
+        "PULSE_SERVER",
+        "PULSE_RUNTIME_PATH",
+        "PIPEWIRE_REMOTE",
+        "PIPEWIRE_RUNTIME_DIR",
+    }
+)
 # Session buses an app may reach; inside the desk only the desk's own runtime dir is allowed.
 BUS_VARIABLES = (b"DBUS_SESSION_BUS_ADDRESS", b"DBUS_SYSTEM_BUS_ADDRESS")
 # Paths go unquoted into the sway config and its exec line.
@@ -42,13 +81,72 @@ FILE_SIZE_LIMIT_BLOCKS = 1048576
 MAX_RUNTIME_DIR = 80
 # A sandboxed host may only let a job connect to some ports; shots then listen in this range.
 PORTS_VARIABLE = "FORGE_SCREENSHOTS_PORTS"
-NULL_ALSA = "pcm.!default { type null }\nctl.!default { type hw card 0 }\n"
+# Playback goes nowhere; with no control device defined, apps cannot touch the real mixer.
+NULL_ALSA = "pcm.!default { type null }\n"
 
 Sleep = Callable[[float], None]
 
 
+def without_own_venv(environ: Mapping[str, str]) -> dict[str, str]:
+    """`environ` minus the virtualenv forge runs in, so `python` and `uv` mean the project's own."""
+    env = {k: v for k, v in environ.items() if k != "VIRTUAL_ENV"}
+    if sys.prefix != sys.base_prefix and "PATH" in env:
+        own = str(Path(sys.prefix) / "bin")
+        env["PATH"] = os.pathsep.join(entry for entry in env["PATH"].split(os.pathsep) if entry != own)
+    return env
+
+
 def inherited_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    return {k: v for k, v in environ.items() if k in INHERITED_VARIABLES or k.startswith(INHERITED_PREFIXES)}
+    env = without_own_venv(environ)
+    return {k: v for k, v in env.items() if k in INHERITED_VARIABLES or k.startswith(INHERITED_PREFIXES)}
+
+
+def setup_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    return {k: v for k, v in without_own_venv(environ).items() if k not in SESSION_VARIABLES}
+
+
+def bus_outside(address: str, runtime_dir: Path) -> bool:
+    """Whether a D-Bus address could reach a bus other than one under `runtime_dir`."""
+    for entry in filter(None, address.split(";")):
+        transport, _, options = entry.partition(":")
+        values = dict(option.partition("=")[::2] for option in options.split(","))
+        if transport != "unix" or set(values) != {"path"}:
+            return True
+        if not Path(os.path.normpath(values["path"])).is_relative_to(runtime_dir):
+            return True
+    return False
+
+
+class Termination:
+    """run() turns termination signals into SystemExit; inside hold() the exit waits.
+
+    Starting a desk process and recording it, or stopping them all, must not be cut short,
+    or a process would outlive the desk in a session of its own.
+    """
+
+    def __init__(self) -> None:
+        self.depth = 0
+        self.pending: int | None = None
+
+    @contextlib.contextmanager
+    def hold(self) -> Iterator[None]:
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+        if self.depth == 0 and self.pending is not None:
+            signum, self.pending = self.pending, None
+            raise SystemExit(128 + signum)
+
+    def request(self, signum: int) -> None:
+        if self.depth:
+            self.pending = signum
+        else:
+            raise SystemExit(128 + signum)
+
+
+TERMINATION = Termination()
 
 
 class DeskError(RuntimeError):
@@ -158,6 +256,7 @@ class Desk:
         display: str = "x11",
         sleep: Sleep = time.sleep,
         startup_timeout: float = 20.0,
+        stop_timeout: float = 5.0,
     ) -> None:
         self.run_dir = run_dir
         self.width = width
@@ -166,7 +265,9 @@ class Desk:
         self.mode = display
         self.sleep = sleep
         self.startup_timeout = startup_timeout
+        self.stop_timeout = stop_timeout
         self.home = run_dir / "home"
+        self.tmp = run_dir / "tmp"
         self.logs = run_dir / "logs"
         self.processes: list[tuple[str, subprocess.Popen[bytes]]] = []
         self.xdg = Path()
@@ -191,6 +292,7 @@ class Desk:
         if not _PLAIN_PATH.fullmatch(str(self.run_dir)):
             raise DeskError(f"run directory {self.run_dir} has characters sway cannot take; set TMPDIR=/tmp")
         self.home.mkdir(parents=True)
+        self.tmp.mkdir()
         self.logs.mkdir()
         self.xdg = Path(tempfile.mkdtemp(prefix="forge-desk-"))
         self.xdg.chmod(0o700)
@@ -233,6 +335,8 @@ class Desk:
             XDG_DATA_HOME=str(self.home / ".local/share"),
             XDG_STATE_HOME=str(self.home / ".local/state"),
             XDG_CACHE_HOME=str(self.home / ".cache"),
+            # Removed with the run, unlike files left in /tmp.
+            TMPDIR=str(self.tmp),
         )
         # Offer apps exactly one display: given both, toolkits pick Wayland, where X11 input cannot reach.
         if self.mode == "x11":
@@ -248,19 +352,21 @@ class Desk:
         if any(name == known for known, _ in self.processes):
             raise DeskError(f"two desk processes are both named {name!r}")
         log = (self.logs / f"{name}.log").open("wb")
-        try:
-            process = subprocess.Popen(
-                ["sh", "-c", f'ulimit -f {FILE_SIZE_LIMIT_BLOCKS}; exec "$@"', "sh", *argv],
-                env=dict(env),
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
-        finally:
-            log.close()
-        self.processes.append((name, process))
+        # Held so the process is recorded, and close() will stop it, before run() may exit.
+        with TERMINATION.hold():
+            try:
+                process = subprocess.Popen(
+                    ["sh", "-c", f'ulimit -f {FILE_SIZE_LIMIT_BLOCKS}; exec "$@"', "sh", *argv],
+                    env=dict(env),
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            finally:
+                log.close()
+            self.processes.append((name, process))
         return process
 
     def verify(self, process: subprocess.Popen[bytes]) -> None:
@@ -274,7 +380,7 @@ class Desk:
             if key in env and env[key] != value.encode():
                 raise DeskError(f"pid {process.pid} has {key.decode()}={env[key].decode()!r}, not the desk's")
         for key in BUS_VARIABLES:
-            if key in env and f"={self.xdg}/".encode() not in env[key]:
+            if key in env and bus_outside(env[key].decode(errors="replace"), self.xdg):
                 raise DeskError(f"pid {process.pid} has {key.decode()}={env[key].decode()!r} outside the desk")
 
     def _environment_after_exec(self, process: subprocess.Popen[bytes], timeout: float = 5.0) -> bytes:
@@ -358,21 +464,23 @@ class Desk:
         return path.read_text(encoding="utf-8", errors="replace")[-limit:]
 
     def close(self) -> None:
-        # Leaders are reaped only after their groups are killed: an unreaped leader keeps its
-        # process group id from being reused, so killpg can only reach what the desk started.
-        for _, process in reversed(self.processes):
-            _signal_group(process, signal.SIGTERM)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and any(exit_status(p) is None for _, p in self.processes):
-            time.sleep(0.05)
-        # Also reaches children that outlived their group leader.
-        for _, process in self.processes:
-            _signal_group(process, signal.SIGKILL)
-        for _, process in self.processes:
-            process.wait()
-        self.processes.clear()
-        if self.xdg != Path():
-            shutil.rmtree(self.xdg, ignore_errors=True)
+        # A termination signal waits until every process is gone (see Termination).
+        with TERMINATION.hold():
+            # Leaders are reaped only after their groups are killed: an unreaped leader keeps
+            # its process group id from being reused, so killpg only reaches what the desk started.
+            for _, process in reversed(self.processes):
+                _signal_group(process, signal.SIGTERM)
+            deadline = time.monotonic() + self.stop_timeout
+            while time.monotonic() < deadline and any(exit_status(p) is None for _, p in self.processes):
+                time.sleep(0.05)
+            # Also reaches children that outlived their group leader.
+            for _, process in self.processes:
+                _signal_group(process, signal.SIGKILL)
+            for _, process in self.processes:
+                process.wait()
+            self.processes.clear()
+            if self.xdg != Path():
+                shutil.rmtree(self.xdg, ignore_errors=True)
 
 
 def exit_status(process: subprocess.Popen[bytes]) -> int | None:
