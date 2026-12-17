@@ -1,9 +1,18 @@
 """The gate registry, the published hooks, forge's own hooks and the CI workflows agree."""
 
+import hashlib
+import io
+import json
 import os
+import shlex
+import shutil
+import stat
 import subprocess
+import sys
+import tarfile
+import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import pytest
 import yaml
@@ -121,6 +130,8 @@ def test_scanners_run_as_push_gates_and_ci_installs_them_beforehand() -> None:
     assert install["if"] == "inputs.scanners"
     names = [step.get("name") for step in steps]
     assert names.index(install["name"]) < names.index("Push stage, before coverage")
+    setup_uv = next(step for step in steps if step.get("uses", "").startswith("astral-sh/setup-uv@"))
+    assert steps.index(setup_uv) < steps.index(install)
     assert load_workflow("ci.yml")["jobs"]["gates"]["with"]["scanners"] == "true"
 
 
@@ -315,3 +326,259 @@ def test_published_workflow_pins_actions_and_runners() -> None:
                 if action and action.startswith("actions/checkout@"):
                     assert step["with"]["persist-credentials"] == "false"
                     assert step["with"]["fetch-depth"] == "0"
+
+
+def _write_python_wrapper(path: Path, body: str) -> None:
+    helper = path.with_suffix(".py")
+    helper.write_text(body, encoding="utf-8")
+    path.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(helper))} "$@"\n',
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+
+
+class ScannerInstallRun(NamedTuple):
+    result: subprocess.CompletedProcess[str]
+    bin_dir: Path
+    github_path: Path
+    curl_urls: list[str]
+    uv_calls: list[dict[str, Any]]
+
+
+def _run_scanner_installer(
+    tmp_path: Path,
+    *,
+    runner_os: str,
+    runner_arch: str,
+    fixtures: dict[str, Path],
+    sha_overrides: dict[str, str] | None = None,
+) -> ScannerInstallRun:
+    script = step_script("lane", "Install security scanners")
+    for pinned, replacement in (sha_overrides or {}).items():
+        assert pinned in script
+        script = script.replace(pinned, replacement, 1)
+
+    runner_temp = tmp_path / "runner temp with spaces"
+    runner_temp.mkdir()
+    bin_dir = runner_temp / "forge-scanners"
+    tool_dir = runner_temp / "forge-scanner-tools"
+    github_path = tmp_path / "github_path"
+    github_path.write_text("", encoding="utf-8")
+
+    isolated_bin = tmp_path / "isolated-bin"
+    isolated_bin.mkdir()
+    for tool in ("bash", "mkdir", "sha256sum", "tar", "gzip", "install"):
+        resolved = shutil.which(tool)
+        assert resolved is not None, f"missing host tool {tool}"
+        (isolated_bin / tool).symlink_to(resolved)
+    python312 = Path(sys.executable).resolve() if sys.version_info[:2] == (3, 12) else shutil.which("python3.12")
+    if python312 is not None:
+        (isolated_bin / "python3.12").symlink_to(python312)
+    assert shutil.which("unzip", path=str(isolated_bin)) is None
+
+    curl_log = tmp_path / "curl-log.json"
+    curl_log.write_text("[]", encoding="utf-8")
+    fixture_map = {url: str(path) for url, path in fixtures.items()}
+    _write_python_wrapper(
+        isolated_bin / "curl",
+        f"""
+import json, shutil, sys
+from pathlib import Path
+
+fixtures = {fixture_map!r}
+log_path = Path({str(curl_log)!r})
+args = sys.argv[1:]
+dest = None
+urls = []
+i = 0
+while i < len(args):
+    arg = args[i]
+    if arg == "-o" or (arg.startswith("-") and not arg.startswith("--") and arg.endswith("o")):
+        if i + 1 >= len(args):
+            sys.stderr.write(f"missing -o target: {{args!r}}\\n")
+            sys.exit(22)
+        dest = args[i + 1]
+        i += 2
+    elif arg.startswith("-"):
+        i += 1
+    else:
+        urls.append(arg)
+        i += 1
+if dest is None or len(urls) != 1 or urls[0] not in fixtures:
+    sys.stderr.write(f"unexpected curl invocation: {{args!r}}\\n")
+    sys.exit(22)
+url = urls[0]
+entries = json.loads(log_path.read_text(encoding="utf-8"))
+entries.append(url)
+log_path.write_text(json.dumps(entries), encoding="utf-8")
+shutil.copyfile(fixtures[url], dest)
+""",
+    )
+
+    real_uv = shutil.which("uv")
+    assert real_uv is not None
+    uv_log = tmp_path / "uv-tool-log.json"
+    uv_log.write_text("[]", encoding="utf-8")
+    _write_python_wrapper(
+        isolated_bin / "uv",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+log_path = Path({str(uv_log)!r})
+if sys.argv[1:3] == ["tool", "install"]:
+    entries = json.loads(log_path.read_text(encoding="utf-8"))
+    entries.append({{
+        "argv": sys.argv[1:],
+        "UV_TOOL_BIN_DIR": os.environ.get("UV_TOOL_BIN_DIR"),
+        "UV_TOOL_DIR": os.environ.get("UV_TOOL_DIR"),
+    }})
+    log_path.write_text(json.dumps(entries), encoding="utf-8")
+    sys.exit(0)
+os.execv({real_uv!r}, [{real_uv!r}, *sys.argv[1:]])
+""",
+    )
+
+    env: dict[str, str] = {
+        "PATH": str(isolated_bin),
+        "RUNNER_OS": runner_os,
+        "RUNNER_ARCH": runner_arch,
+        "UV_TOOL_BIN_DIR": str(bin_dir),
+        "UV_TOOL_DIR": str(tool_dir),
+        "GITHUB_PATH": str(github_path),
+    }
+    for key in (
+        "HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "UV_CACHE_DIR",
+        "UV_PYTHON_INSTALL_DIR",
+        "UV_OFFLINE",
+        "UV_PYTHON_DOWNLOADS",
+        "UV_PYTHON_PREFERENCE",
+    ):
+        if key in os.environ:
+            env[key] = os.environ[key]
+
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+        cwd=runner_temp,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    curl_urls: list[str] = json.loads(curl_log.read_text(encoding="utf-8"))
+    uv_calls: list[dict[str, Any]] = json.loads(uv_log.read_text(encoding="utf-8"))
+    return ScannerInstallRun(result, bin_dir, github_path, curl_urls, uv_calls)
+
+
+def test_windows_scanner_install_extracts_only_gitleaks_without_unzip(tmp_path: Path) -> None:
+    fixtures_dir = tmp_path / "fixtures"
+    fixtures_dir.mkdir()
+    gitleaks_zip = fixtures_dir / "gitleaks_8.30.1_windows_x64.zip"
+    with zipfile.ZipFile(gitleaks_zip, "w") as zf:
+        zf.writestr("gitleaks.exe", b"MZ-synthetic-gitleaks")
+        zf.writestr("README.md", b"do not install")
+        zf.writestr("LICENSE", b"do not install")
+    osv_exe = fixtures_dir / "osv-scanner_windows_amd64.exe"
+    osv_exe.write_bytes(b"MZ-synthetic-osv")
+
+    gitleaks_url = "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip"
+    osv_url = "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_windows_amd64.exe"
+    run = _run_scanner_installer(
+        tmp_path,
+        runner_os="Windows",
+        runner_arch="X64",
+        fixtures={gitleaks_url: gitleaks_zip, osv_url: osv_exe},
+        sha_overrides={
+            "d29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e": hashlib.sha256(
+                gitleaks_zip.read_bytes()
+            ).hexdigest(),
+            "7121dcf420aefbbf89a7f0050c4d3094e079ff93afd334dfc96f16b02ec85800": hashlib.sha256(
+                osv_exe.read_bytes()
+            ).hexdigest(),
+        },
+    )
+
+    assert run.result.returncode == 0, run.result.stderr
+    assert sorted(p.name for p in run.bin_dir.iterdir()) == ["gitleaks.exe", "osv-scanner.exe"]
+    assert (run.bin_dir / "gitleaks.exe").read_bytes() == b"MZ-synthetic-gitleaks"
+    assert (run.bin_dir / "osv-scanner.exe").read_bytes() == b"MZ-synthetic-osv"
+    assert stat.S_IMODE((run.bin_dir / "gitleaks.exe").stat().st_mode) & 0o111
+    assert stat.S_IMODE((run.bin_dir / "osv-scanner.exe").stat().st_mode) & 0o111
+    assert run.curl_urls == [gitleaks_url, osv_url]
+    assert len(run.uv_calls) == 1
+    assert "--no-build" in run.uv_calls[0]["argv"]
+    assert "semgrep==1.186.0" in run.uv_calls[0]["argv"]
+    assert run.uv_calls[0]["UV_TOOL_BIN_DIR"] == str(run.bin_dir)
+    assert run.github_path.read_text(encoding="utf-8").splitlines() == [str(run.bin_dir)]
+
+
+def test_windows_scanner_install_rejects_a_bad_checksum_before_installing(tmp_path: Path) -> None:
+    fixtures_dir = tmp_path / "fixtures"
+    fixtures_dir.mkdir()
+    bad_zip = fixtures_dir / "gitleaks_8.30.1_windows_x64.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("gitleaks.exe", b"tampered-binary")
+
+    gitleaks_url = "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip"
+    run = _run_scanner_installer(
+        tmp_path,
+        runner_os="Windows",
+        runner_arch="X64",
+        fixtures={gitleaks_url: bad_zip},
+    )
+
+    assert run.result.returncode != 0
+    assert "gitleaks_8.30.1_windows_x64.zip: FAILED" in run.result.stdout
+    assert run.curl_urls == [gitleaks_url]
+    assert list(run.bin_dir.iterdir()) == []
+    assert not (run.bin_dir.parent / "gitleaks.exe").exists()
+    assert run.uv_calls == []
+    assert run.github_path.read_text(encoding="utf-8") == ""
+
+
+def test_unix_scanner_install_extracts_only_gitleaks(tmp_path: Path) -> None:
+    fixtures_dir = tmp_path / "fixtures"
+    fixtures_dir.mkdir()
+    gitleaks_tar = fixtures_dir / "gitleaks_8.30.1_linux_x64.tar.gz"
+    with tarfile.open(gitleaks_tar, "w:gz") as tf:
+        for name, payload, mode in (
+            ("gitleaks", b"#!/bin/sh\necho gitleaks\n", 0o755),
+            ("README.md", b"do not install", 0o644),
+            ("LICENSE", b"do not install", 0o644),
+        ):
+            info = tarfile.TarInfo(name=name)
+            info.size = len(payload)
+            info.mode = mode
+            tf.addfile(info, io.BytesIO(payload))
+    osv_bin = fixtures_dir / "osv-scanner_linux_amd64"
+    osv_bin.write_bytes(b"#!/bin/sh\necho osv\n")
+
+    gitleaks_url = "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz"
+    osv_url = "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64"
+    run = _run_scanner_installer(
+        tmp_path,
+        runner_os="Linux",
+        runner_arch="X64",
+        fixtures={gitleaks_url: gitleaks_tar, osv_url: osv_bin},
+        sha_overrides={
+            "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb": hashlib.sha256(
+                gitleaks_tar.read_bytes()
+            ).hexdigest(),
+            "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8": hashlib.sha256(
+                osv_bin.read_bytes()
+            ).hexdigest(),
+        },
+    )
+
+    assert run.result.returncode == 0, run.result.stderr
+    assert sorted(p.name for p in run.bin_dir.iterdir()) == ["gitleaks", "osv-scanner"]
+    assert (run.bin_dir / "gitleaks").read_bytes() == b"#!/bin/sh\necho gitleaks\n"
+    assert (run.bin_dir / "osv-scanner").read_bytes() == b"#!/bin/sh\necho osv\n"
+    assert stat.S_IMODE((run.bin_dir / "gitleaks").stat().st_mode) & 0o111
+    assert stat.S_IMODE((run.bin_dir / "osv-scanner").stat().st_mode) & 0o111
+    assert run.curl_urls == [gitleaks_url, osv_url]
+    assert len(run.uv_calls) == 1
+    assert run.github_path.read_text(encoding="utf-8").splitlines() == [str(run.bin_dir)]
