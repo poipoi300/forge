@@ -262,7 +262,11 @@ def test_setup_cannot_reach_the_callers_display(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setenv("DISPLAY", ":0")
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-1")
     monkeypatch.setenv("KEPT", "yes")
-    probe = [sys.executable, "-c", "import os; open('seen', 'w').write(repr(sorted(os.environ)))"]
+    probe = [
+        sys.executable,
+        "-c",
+        "import os; open('seen', 'w').write(repr(sorted(os.environ)) + open(os.environ['ALSA_CONFIG_PATH']).read())",
+    ]
     shots.run_setup(
         parse(
             {
@@ -275,10 +279,23 @@ def test_setup_cannot_reach_the_callers_display(tmp_path: Path, monkeypatch: pyt
         {"repo": str(tmp_path)},
         tmp_path,
         lambda _: None,
+        alsa_config=tmp_path / "alsa.conf",
     )
     seen = (tmp_path / "seen").read_text(encoding="utf-8")
     assert "'KEPT'" in seen
+    assert seen.endswith("pcm.!default { type null }\n")
     assert "'DISPLAY'" not in seen and "'WAYLAND_DISPLAY'" not in seen
+
+
+def test_a_signal_left_pending_does_not_carry_into_the_next_run() -> None:
+    shots.TERMINATION.pending = 15
+    try:
+        with shots._exit_on_termination():
+            assert shots.TERMINATION.pending is None
+            shots.TERMINATION.pending = 2
+        assert shots.TERMINATION.pending is None
+    finally:
+        shots.TERMINATION.pending = None
 
 
 def test_failed_setup_stops_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -15,7 +15,15 @@ from pathlib import Path
 from types import FrameType
 
 from forge.screenshots import fixtures, images, isolation
-from forge.screenshots.desk import TERMINATION, Desk, DeskError, exit_status, free_port, setup_environment
+from forge.screenshots.desk import (
+    NULL_ALSA,
+    TERMINATION,
+    Desk,
+    DeskError,
+    exit_status,
+    free_port,
+    setup_environment,
+)
 from forge.screenshots.scenario import Command, Scenario, ScenarioError, Shot, expand
 
 Print = Callable[[str], None]
@@ -33,9 +41,11 @@ def _scale(value: float) -> str:
     return str(int(value)) if value == int(value) else str(value)
 
 
-def run_setup(command: Command, values: Mapping[str, str], root: Path, emit: Print) -> None:
+def run_setup(command: Command, values: Mapping[str, str], root: Path, emit: Print, *, alsa_config: Path) -> None:
     argv = [expand(arg, values) for arg in command.argv]
-    env = setup_environment(os.environ)
+    # Setup gets no session buses; ALSA would otherwise fall back to the sound card.
+    alsa_config.write_text(NULL_ALSA, encoding="utf-8")
+    env = setup_environment(os.environ) | {"ALSA_CONFIG_PATH": str(alsa_config)}
     env.update({key: expand(value, values) for key, value in command.env.items()})
     cwd = Path(expand(command.cwd, values)) if command.cwd else root
     emit(f"setup: {' '.join(argv)}")
@@ -105,12 +115,14 @@ def _exit_on_termination() -> Iterator[None]:
     def stop(signum: int, _frame: FrameType | None) -> None:
         TERMINATION.request(signum)
 
+    TERMINATION.pending = None
     previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
         yield
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        TERMINATION.pending = None
 
 
 def run(
@@ -140,7 +152,7 @@ def run(
         with _exit_on_termination():
             fixtures.lay_out(scenario.fixtures, cache / "fixtures", session / "fixtures")
             for command in scenario.setup:
-                run_setup(command, values, root, emit)
+                run_setup(command, values, root, emit, alsa_config=session / "setup-alsa.conf")
             if scenario.network == "isolated":
                 isolate()
             for shot in scenario.shots:

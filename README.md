@@ -130,7 +130,10 @@ fresh runtime directory, with a throwaway `HOME` and `TMPDIR` and ALSA null
 audio. Its processes see only an allowlist of the caller's variables
 (locale, `PATH`, GPU driver selection), so no session socket address
 reaches them. Setup commands get the caller's environment minus its
-display, compositor, bus and audio variables. After setup, the run enters
+display, compositor, bus and audio variables, and ALSA null audio. Without
+`SSH_AUTH_SOCK`, setup cannot fetch git dependencies over ssh through the
+agent; gpg-agent stays reachable at its fixed path, so a setup command that
+signs could open pinentry on the caller's display. After setup, the run enters
 its own user, network and mount namespaces, which cut abstract sockets
 (such as the caller's Xwayland) and the network. `network = "host"` skips
 that step, for hosts without unprivileged user namespaces; abstract sockets

@@ -7,7 +7,7 @@ import signal
 import socket
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -179,7 +179,10 @@ def test_exit_status_leaves_the_process_unreaped(desk: Desk) -> None:
         ("unix:path=/x/desk/bus;unix:path=/run/user/1000/bus", True),
         ("unix:path=/x/desk/../../run/user/1000/bus", True),
         ("unix:abstract=/tmp/dbus-x", True),
-        ("unix:path=/x/desk/bus,guid=1", True),
+        ("unix:path=/x/desk/bus,guid=1", False),
+        ("unix:guid=1", True),
+        ("unix:path=/x/desk/%2e%2e/%2e%2e/run/user/1000/bus", True),
+        ("unix:path=/x/desk/%62us", False),
         ("tcp:host=localhost,port=1", True),
         ("unix:path=/x/desktop/bus", True),
     ],
@@ -219,6 +222,16 @@ def test_termination_waits_for_a_held_block() -> None:
     assert termination.pending is None
 
 
+def test_a_signal_held_while_an_error_leaves_still_stops() -> None:
+    termination = desk_module.Termination()
+    with pytest.raises(SystemExit) as stopped, termination.hold():
+        termination.request(15)
+        raise ValueError("spawn failed")
+    assert stopped.value.code == 143
+    assert isinstance(stopped.value.__context__, ValueError)
+    assert termination.pending is None
+
+
 def test_a_signal_during_close_still_stops_every_process(fake_tools: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from forge.screenshots import run as shots
 
@@ -230,7 +243,7 @@ def test_a_signal_during_close_still_stops_every_process(fake_tools: Path, monke
             "time.sleep(60)"
         ),
     ]
-    real_exit_status = desk_module.exit_status
+    real_exit_status: Callable[[subprocess.Popen[bytes]], int | None] = desk_module.exit_status
     sent: list[int] = []
 
     def exit_status_then_signal(process: subprocess.Popen[bytes]) -> int | None:

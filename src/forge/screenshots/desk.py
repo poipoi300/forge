@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
+from urllib.parse import unquote
 
 from forge.screenshots.scenario import Click, Drag, Key, Look, Move, Ready, Step, Type, Wait
 
@@ -109,8 +110,9 @@ def bus_outside(address: str, runtime_dir: Path) -> bool:
     """Whether a D-Bus address could reach a bus other than one under `runtime_dir`."""
     for entry in filter(None, address.split(";")):
         transport, _, options = entry.partition(":")
-        values = dict(option.partition("=")[::2] for option in options.split(","))
-        if transport != "unix" or set(values) != {"path"}:
+        # D-Bus escapes bytes in values as %XX; decode before judging the path.
+        values = {key: unquote(value) for key, _, value in (option.partition("=") for option in options.split(","))}
+        if transport != "unix" or "path" not in values or set(values) - {"path", "guid"}:
             return True
         if not Path(os.path.normpath(values["path"])).is_relative_to(runtime_dir):
             return True
@@ -122,6 +124,10 @@ class Termination:
 
     Starting a desk process and recording it, or stopping them all, must not be cut short,
     or a process would outlive the desk in a session of its own.
+
+    The handler raises asynchronously, so a second signal in the few bytecodes between the
+    first exit and the start of close()'s hold still skips the teardown. Closing that gap
+    takes a handler that only records the signal and loops that check it.
     """
 
     def __init__(self) -> None:
@@ -135,9 +141,10 @@ class Termination:
             yield
         finally:
             self.depth -= 1
-        if self.depth == 0 and self.pending is not None:
-            signum, self.pending = self.pending, None
-            raise SystemExit(128 + signum)
+            # Also when an error is leaving the block: the exit replaces it.
+            if self.depth == 0 and self.pending is not None:
+                signum, self.pending = self.pending, None
+                raise SystemExit(128 + signum)
 
     def request(self, signum: int) -> None:
         if self.depth:
