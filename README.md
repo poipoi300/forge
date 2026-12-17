@@ -133,6 +133,9 @@ when enough pixels changed beyond the threshold, so a rerun that looks the
 same commits nothing.
 
 ```toml
+format = "webp"            # png (default), webp or jpeg; lossy keeps photos under size limits
+quality = 90
+
 [desk]
 width = 2580
 height = 1720

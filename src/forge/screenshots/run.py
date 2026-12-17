@@ -119,8 +119,8 @@ def run(
                 if isinstance(e, OSError):
                     emit(traceback.format_exc())
                 continue
-            target = scenario.output_dir / f"{shot.name}.png"
-            outcome = images.publish(capture_path, target, scenario.threshold, force=force)
+            target = scenario.output_dir / f"{shot.name}.{scenario.encoding.extension}"
+            outcome = images.publish(capture_path, target, scenario.threshold, scenario.encoding, force=force)
             emit(f"{shot.name}: {outcome} {target.relative_to(root)}")
     finally:
         if keep_run or failed:

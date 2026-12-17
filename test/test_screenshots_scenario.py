@@ -38,6 +38,8 @@ def scenario(**overrides: Any) -> dict[str, Any]:
 def test_a_full_scenario_parses(tmp_path: Path) -> None:
     data = scenario(
         output_dir="images",
+        format="webp",
+        quality=85,
         network="host",
         threshold={"pixel_tolerance": 8, "max_changed_fraction": 0.01},
         fixtures=[{"url": "https://example.org/a.jpg", "sha256": SHA, "dest": "books/a/01.jpg"}],
@@ -75,6 +77,7 @@ def test_a_full_scenario_parses(tmp_path: Path) -> None:
     parsed = parse(data, tmp_path)
     assert parsed.output_dir == tmp_path / "images"
     assert parsed.network == "host"
+    assert (parsed.encoding.format, parsed.encoding.quality, parsed.encoding.extension) == ("webp", 85, "webp")
     assert parsed.threshold.pixel_tolerance == 8
     assert parsed.fixtures[0].dest == "books/a/01.jpg"
     assert parsed.setup[0].env == {"CARGO_TARGET_DIR": "{cache}/target"}
@@ -121,6 +124,8 @@ def test_templates_expand_and_escape_braces() -> None:
         (scenario(output_dir="/abs"), "output_dir: must be a relative path"),
         (scenario(output_dir="../up"), "output_dir: must be a relative path"),
         (scenario(network="none"), "network: expected"),
+        (scenario(format="gif"), "format: expected"),
+        (scenario(quality=0), "quality: expected 1-100"),
         (scenario(desk={"width": 1}), "missing 'height'"),
         (scenario(desk={"width": 0, "height": 1}), "must be positive"),
         (scenario(desk={"width": 1, "height": 1, "display": "x12"}), "display: expected"),

@@ -19,7 +19,9 @@ from forge import cli
 from forge.screenshots import fixtures, images, isolation
 from forge.screenshots import run as shots
 from forge.screenshots.desk import DeskError
-from forge.screenshots.scenario import Fixture, Shot, Threshold, parse
+from forge.screenshots.scenario import Encoding, Fixture, Shot, Threshold, parse
+
+PNG = Encoding()
 
 
 def png(path: Path, color: str | tuple[int, int, int], size: tuple[int, int] = (10, 10)) -> Path:
@@ -30,18 +32,33 @@ def png(path: Path, color: str | tuple[int, int, int], size: tuple[int, int] = (
 def test_publish_writes_new_and_visibly_changed_images_only(tmp_path: Path) -> None:
     target = tmp_path / "out" / "hero.png"
     threshold = Threshold(pixel_tolerance=16, max_changed_fraction=0.05)
-    assert images.publish(png(tmp_path / "a.png", (100, 100, 100)), target, threshold) == "new"
-    assert images.publish(png(tmp_path / "b.png", (110, 100, 100)), target, threshold) == "unchanged"
-    assert images.publish(png(tmp_path / "b.png", (110, 100, 100)), target, threshold, force=True) == "updated"
+    assert images.publish(png(tmp_path / "a.png", (100, 100, 100)), target, threshold, PNG) == "new"
+    assert images.publish(png(tmp_path / "b.png", (110, 100, 100)), target, threshold, PNG) == "unchanged"
+    assert images.publish(png(tmp_path / "b.png", (110, 100, 100)), target, threshold, PNG, force=True) == "updated"
     speck = Image.new("RGB", (10, 10), (110, 100, 100))
     speck.putpixel((0, 0), (255, 0, 0))
     speck.save(tmp_path / "c.png")
-    assert images.publish(tmp_path / "c.png", target, threshold) == "unchanged"
-    assert images.publish(png(tmp_path / "d.png", "white"), target, threshold) == "updated"
+    assert images.publish(tmp_path / "c.png", target, threshold, PNG) == "unchanged"
+    assert images.publish(png(tmp_path / "d.png", "white"), target, threshold, PNG) == "updated"
     with Image.open(target) as written:
         assert written.getpixel((5, 5)) == (255, 255, 255)
     assert images.changed_fraction(target, png(tmp_path / "e.png", "white", (5, 5)), 0) == 1.0
     assert not list(target.parent.glob(".*tmp"))
+
+
+@pytest.mark.parametrize(("encoding", "kind"), [(Encoding("webp", 80), "WEBP"), (Encoding("jpeg", 85), "JPEG")])
+def test_lossy_formats_compare_encoded_images(tmp_path: Path, encoding: Encoding, kind: str) -> None:
+    capture = tmp_path / "capture.png"
+    noise = Image.effect_noise((64, 64), 60).convert("RGBA")
+    noise.save(capture)
+    target = tmp_path / f"hero.{encoding.extension}"
+    threshold = Threshold(pixel_tolerance=0, max_changed_fraction=0)
+    assert images.publish(capture, target, threshold, encoding) == "new"
+    with Image.open(target) as written:
+        assert written.format == kind
+    # Re-encoding the same capture is not a change, even with zero tolerance.
+    assert images.publish(capture, target, threshold, encoding) == "unchanged"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["capture.png", target.name]
 
 
 class FakeResponse(io.BytesIO):
@@ -205,7 +222,13 @@ def test_capture_shot_runs_services_and_the_app_on_a_desk(fake_tools: Path) -> N
     crashing = parse(
         {
             "desk": {"width": 8, "height": 6},
-            "shots": [{"name": "x", "app": {"argv": ["true"], "startup": 0}, "settle": 0.2}],
+            "shots": [
+                {
+                    "name": "x",
+                    "app": {"argv": [sys.executable, "-c", "import time; time.sleep(0.3)"], "startup": 0},
+                    "settle": 1,
+                }
+            ],
         },
         root,
     )

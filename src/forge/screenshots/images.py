@@ -12,7 +12,7 @@ from typing import Literal
 
 from PIL import Image, ImageChops
 
-from forge.screenshots.scenario import Threshold
+from forge.screenshots.scenario import Encoding, Threshold
 
 Outcome = Literal["new", "updated", "unchanged"]
 
@@ -31,17 +31,31 @@ def changed_fraction(old: Path, new: Path, tolerance: int) -> float:
     return sum(histogram[tolerance + 1 :]) / (first.width * first.height)
 
 
-def publish(capture: Path, target: Path, threshold: Threshold, *, force: bool = False) -> Outcome:
+def encode(capture: Path, out: Path, encoding: Encoding) -> None:
+    with Image.open(capture) as image:
+        if encoding.format == "png":
+            image.save(out, format="PNG", optimize=True)
+        elif encoding.format == "webp":
+            image.save(out, format="WEBP", quality=encoding.quality, method=6)
+        else:
+            image.convert("RGB").save(out, format="JPEG", quality=encoding.quality, optimize=True, progressive=True)
+
+
+def publish(capture: Path, target: Path, threshold: Threshold, encoding: Encoding, *, force: bool = False) -> Outcome:
+    """Encode `capture` and replace `target` with it unless the two look the same.
+
+    The comparison uses the encoded image, so lossy compression alone never counts as a change.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = target.with_name(f".{target.name}.tmp")
+    encode(capture, staged, encoding)
     outcome: Outcome = "updated" if target.exists() else "new"
     if (
         outcome == "updated"
         and not force
-        and changed_fraction(target, capture, threshold.pixel_tolerance) <= threshold.max_changed_fraction
+        and changed_fraction(target, staged, threshold.pixel_tolerance) <= threshold.max_changed_fraction
     ):
+        staged.unlink()
         return "unchanged"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    staged = target.with_name(f".{target.name}.tmp")
-    with Image.open(capture) as image:
-        image.save(staged, format="PNG", optimize=True)
     staged.replace(target)
     return outcome

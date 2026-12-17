@@ -56,6 +56,22 @@ class Threshold:
     max_changed_fraction: float = 0.002
 
 
+ImageFormat = Literal["png", "webp", "jpeg"]
+EXTENSIONS: dict[str, str] = {"png": "png", "webp": "webp", "jpeg": "jpg"}
+
+
+@dataclass(frozen=True)
+class Encoding:
+    """How published images are written: lossless PNG, or lossy WebP/JPEG at `quality` to keep photos small."""
+
+    format: ImageFormat = "png"
+    quality: int = 90
+
+    @property
+    def extension(self) -> str:
+        return EXTENSIONS[self.format]
+
+
 @dataclass(frozen=True)
 class DeskSpec:
     width: int
@@ -178,6 +194,7 @@ class Scenario:
     root: Path
     output_dir: Path
     network: Literal["isolated", "host"]
+    encoding: Encoding
     threshold: Threshold
     fixtures: tuple[Fixture, ...]
     setup: tuple[Command, ...]
@@ -399,6 +416,12 @@ def parse(data: Mapping[str, Any], root: Path) -> Scenario:
     network = top.text("network", "isolated")
     if network not in ("isolated", "host"):
         raise ScenarioError("scenario.network: expected 'isolated' or 'host'")
+    image_format = top.text("format", "png")
+    if image_format not in EXTENSIONS:
+        raise ScenarioError("scenario.format: expected 'png', 'webp' or 'jpeg'")
+    encoding = Encoding(cast(ImageFormat, image_format), top.integer("quality", 90))
+    if not 1 <= encoding.quality <= 100:
+        raise ScenarioError("scenario.quality: expected 1-100")
     desk = _desk(top.table("desk"), None)
     threshold_table = top.table("threshold")
     threshold = Threshold()
@@ -424,7 +447,14 @@ def parse(data: Mapping[str, Any], root: Path) -> Scenario:
     if duplicates:
         raise ScenarioError(f"scenario: duplicate shot name(s) {', '.join(duplicates)}")
     return Scenario(
-        root, root / output, cast(Literal["isolated", "host"], network), threshold, fixtures, tuple(setup), shots
+        root,
+        root / output,
+        cast(Literal["isolated", "host"], network),
+        encoding,
+        threshold,
+        fixtures,
+        tuple(setup),
+        shots,
     )
 
 

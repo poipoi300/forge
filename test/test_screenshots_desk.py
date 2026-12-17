@@ -122,6 +122,9 @@ def test_verify_refuses_processes_outside_the_desk(desk: Desk) -> None:
     wrong_wayland = sleeper(desk, "wl", {"WAYLAND_DISPLAY": "wayland-user"})
     with pytest.raises(DeskError, match="WAYLAND_DISPLAY='wayland-user'"):
         desk.verify(wrong_wayland)
+    quick = desk.spawn("quick", ["no-such-program-anywhere"], desk.app_env({}))
+    with pytest.raises(DeskError, match="'no-such-program-anywhere' exited with 127"):
+        desk.verify(quick)
     gone = subprocess.Popen(["true"])
     gone.wait()
     with pytest.raises(DeskError, match="cannot read the environment"):

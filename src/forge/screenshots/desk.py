@@ -162,6 +162,7 @@ class Desk:
         self.home = run_dir / "home"
         self.logs = run_dir / "logs"
         self.processes: list[tuple[str, subprocess.Popen[bytes]]] = []
+        self.programs: dict[int, str] = {}
         self.xdg = Path()
         self.wayland = ""
         self.display = ""
@@ -250,20 +251,12 @@ class Desk:
         finally:
             log.close()
         self.processes.append((name, process))
+        self.programs[process.pid] = argv[0]
         return process
 
     def verify(self, process: subprocess.Popen[bytes]) -> None:
         """Refuse to go on if a process could reach a runtime directory other than the desk's."""
-        raw = b""
-        for _ in range(50):
-            try:
-                raw = Path(f"/proc/{process.pid}/environ").read_bytes()
-            except OSError as e:
-                raise DeskError(f"cannot read the environment of pid {process.pid}: {e.strerror}") from e
-            if raw:
-                break
-            # Empty while the process is between fork and exec.
-            time.sleep(0.02)
+        raw = self._environment_after_exec(process)
         env = dict(entry.split(b"=", 1) for entry in raw.split(b"\0") if b"=" in entry)
         if env.get(b"XDG_RUNTIME_DIR") != str(self.xdg).encode():
             found = env.get(b"XDG_RUNTIME_DIR", b"").decode()
@@ -271,6 +264,30 @@ class Desk:
         for key, value in ((b"WAYLAND_DISPLAY", self.wayland), (b"DISPLAY", self.display)):
             if key in env and env[key] != value.encode():
                 raise DeskError(f"pid {process.pid} has {key.decode()}={env[key].decode()!r}, not the desk's")
+
+    def _environment_after_exec(self, process: subprocess.Popen[bytes], timeout: float = 5.0) -> bytes:
+        """The process's environment once it runs the program the desk started.
+
+        Popen can return before the child has exec'd, and until then /proc shows the
+        parent's environment, so wait for the command line to name the program first.
+        """
+        program = self.programs.get(process.pid, "").encode()
+        proc = Path(f"/proc/{process.pid}")
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                started = proc.joinpath("cmdline").read_bytes().split(b"\0", 1)[0] == program
+                if started:
+                    return proc.joinpath("environ").read_bytes()
+            except OSError as e:
+                raise DeskError(f"cannot read the environment of pid {process.pid}: {e.strerror}") from e
+            if process.poll() is not None:
+                raise DeskError(
+                    f"{program.decode()!r} exited with {process.returncode} before its environment was checked"
+                )
+            if time.monotonic() > deadline:
+                raise DeskError(f"pid {process.pid} did not start {program.decode()!r}")
+            time.sleep(0.01)
 
     def wait_ready(self, name: str, process: subprocess.Popen[bytes], ready: Ready, value: str) -> None:
         deadline = time.monotonic() + ready.timeout
