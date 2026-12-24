@@ -170,6 +170,102 @@ def test_exit_status_leaves_the_process_unreaped(desk: Desk) -> None:
     assert desk_module.exit_status(killed) == -9
 
 
+def test_spawned_processes_can_size_large_memfd_without_sigxfsz(desk: Desk) -> None:
+    # Mesa lavapipe backs Vulkan device memory with memfd_create + ftruncate; a process-wide
+    # RLIMIT_FSIZE kills such allocations with SIGXFSZ (-25) even when logs are tiny.
+    script = (
+        "import os, signal; signal.signal(signal.SIGXFSZ, signal.SIG_DFL); "
+        "fd = os.memfd_create('lavapipe'); "
+        "os.ftruncate(fd, 1200 * 1024 * 1024); os.close(fd); print('ok')"
+    )
+    proc = desk.spawn("memfd", [sys.executable, "-c", script], desk.app_env({}))
+    while desk_module.exit_status(proc) is None:
+        pass
+    assert desk_module.exit_status(proc) == 0
+    assert "ok" in desk.log_tail("memfd")
+    # log_tail also reads live logs without waiting for a still-running process.
+    live = sleeper(desk, "live")
+    assert desk.log_tail("live") == ""
+    assert desk_module.exit_status(live) is None
+
+
+def test_desk_caps_runaway_process_logs_without_blocking_the_child(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(desk_module, "LOG_SIZE_LIMIT_BYTES", 2048)
+    script = (
+        "import sys\n"
+        "chunk = b'x' * 8192\n"
+        "for _ in range(32):\n"
+        "    sys.stdout.buffer.write(chunk)\n"
+        "sys.stdout.buffer.flush()\n"
+    )
+    noisy = desk.spawn("noisy", [sys.executable, "-c", script], desk.app_env({}))
+    while desk_module.exit_status(noisy) is None:
+        pass
+    assert desk_module.exit_status(noisy) == 0
+    tail = desk.log_tail("noisy")
+    assert "[forge: log truncated after 2048 bytes]" in tail
+    assert (desk.logs / "noisy.log").stat().st_size == 2048
+
+
+def test_log_write_failure_keeps_draining_so_child_does_not_get_sigpipe(desk: Desk) -> None:
+    # A full tmpfs must stop writing to the log file without closing the pipe read end,
+    # otherwise the child dies from SIGPIPE on its next stdout/stderr write.
+    (desk.logs / "full.log").symlink_to("/dev/full")
+    script = (
+        "import sys\n"
+        "chunk = b'y' * 8192\n"
+        "for _ in range(32):\n"
+        "    sys.stdout.buffer.write(chunk)\n"
+        "    sys.stdout.buffer.flush()\n"
+    )
+    proc = desk.spawn("full", [sys.executable, "-c", script], desk.app_env({}))
+    while desk_module.exit_status(proc) is None:
+        pass
+    assert desk_module.exit_status(proc) == 0
+
+
+def test_spawn_failure_paths_never_orphan_processes_or_leak_handles(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom_popen(*_args: object, **_kwargs: object) -> object:
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(subprocess, "Popen", boom_popen)
+    with pytest.raises(OSError, match="spawn failed"):
+        desk.spawn("never", ["true"], desk.app_env({}))
+    assert all(name != "never" for name, _ in desk.processes)
+    monkeypatch.undo()
+
+    def boom_start(self: object) -> None:
+        raise RuntimeError("thread limit")
+
+    monkeypatch.setattr(desk_module.threading.Thread, "start", boom_start)
+    with pytest.raises(RuntimeError, match="thread limit"):
+        sleeper(desk, "recorded")
+    monkeypatch.undo()
+    # The process was already registered, so close() will still reap it cleanly.
+    assert any(name == "recorded" for name, _ in desk.processes)
+    assert "recorded" not in desk._log_threads
+
+
+def test_wait_ready_log_flushes_output_when_process_exits_immediately(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fast = desk.spawn("fast", ["sh", "-c", "exit 0"], desk.app_env({}))
+    while desk_module.exit_status(fast) is None:
+        pass
+    desk._join_log("fast")
+    # Simulate the log drain thread flushing the ready line only when joined after exit.
+    log_path = desk.logs / "fast.log"
+    monkeypatch.setattr(
+        desk, "_join_log", lambda _name, timeout=1.0: log_path.write_text("ready-now\n", encoding="utf-8")
+    )
+    desk.wait_ready("fast", fast, Ready("log", "ready-now", 5), "ready-now")
+    monkeypatch.undo()
+    with pytest.raises(DeskError, match="fast exited with 0 before it was ready"):
+        desk.wait_ready("fast", fast, Ready("log", "never-printed", 5), "never-printed")
+
+
 @pytest.mark.parametrize(
     ("address", "outside"),
     [

@@ -19,10 +19,12 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import TracebackType
+from typing import IO
 from urllib.parse import unquote
 
 from forge.screenshots.scenario import Click, Drag, Key, Look, Move, Ready, Step, Type, Wait
@@ -76,8 +78,10 @@ SESSION_VARIABLES = frozenset(
 BUS_VARIABLES = (b"DBUS_SESSION_BUS_ADDRESS", b"DBUS_SYSTEM_BUS_ADDRESS")
 # Paths go unquoted into the sway config and its exec line.
 _PLAIN_PATH = re.compile(r"[A-Za-z0-9._/+-]+")
-# Each desk process may write at most 1 GiB to any one file (ulimit -f counts 1 KiB blocks).
-FILE_SIZE_LIMIT_BLOCKS = 1048576
+# Each desk process's stdout/stderr log is capped at 1 GiB by a pipe writer rather than
+# RLIMIT_FSIZE (ulimit -f), which also breaks ftruncate() on anonymous memfd allocations
+# used by software Vulkan drivers such as Mesa lavapipe (SIGXFSZ / EFBIG).
+LOG_SIZE_LIMIT_BYTES = 1024**3
 # Unix socket paths hold at most 107 bytes; leave room for the socket names.
 MAX_RUNTIME_DIR = 80
 # A sandboxed host may only let a job connect to some ports; shots then listen in this range.
@@ -277,6 +281,7 @@ class Desk:
         self.tmp = run_dir / "tmp"
         self.logs = run_dir / "logs"
         self.processes: list[tuple[str, subprocess.Popen[bytes]]] = []
+        self._log_threads: dict[str, threading.Thread] = {}
         self.xdg = Path()
         self.wayland = ""
         self.display = ""
@@ -358,22 +363,38 @@ class Desk:
     ) -> subprocess.Popen[bytes]:
         if any(name == known for known, _ in self.processes):
             raise DeskError(f"two desk processes are both named {name!r}")
-        log = (self.logs / f"{name}.log").open("wb")
+        log = (self.logs / f"{name}.log").open("wb", buffering=0)
         # Held so the process is recorded, and close() will stop it, before run() may exit.
         with TERMINATION.hold():
             try:
                 process = subprocess.Popen(
-                    ["sh", "-c", f'ulimit -f {FILE_SIZE_LIMIT_BLOCKS}; exec "$@"', "sh", *argv],
+                    ["sh", "-c", 'exec "$@"', "sh", *argv],
                     env=dict(env),
                     cwd=cwd,
                     stdin=subprocess.DEVNULL,
-                    stdout=log,
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
+                    bufsize=0,
                     start_new_session=True,
                 )
-            finally:
+            except BaseException:
                 log.close()
+                raise
             self.processes.append((name, process))
+            assert process.stdout is not None
+            thread = threading.Thread(
+                target=_drain_log,
+                args=(process.stdout, log, LOG_SIZE_LIMIT_BYTES),
+                name=f"forge-desk-log-{name}",
+                daemon=True,
+            )
+            try:
+                thread.start()
+            except BaseException:
+                log.close()
+                process.stdout.close()
+                raise
+            self._log_threads[name] = thread
         return process
 
     def verify(self, process: subprocess.Popen[bytes]) -> None:
@@ -432,6 +453,10 @@ class Desk:
                 return
             status = exit_status(process)
             if status is not None:
+                if ready.kind == "log":
+                    self._join_log(name)
+                    if re.search(value, log.read_text(encoding="utf-8", errors="replace")) is not None:
+                        return
                 raise DeskError(f"{name} exited with {status} before it was ready:\n{self.log_tail(name)}")
             if time.monotonic() > deadline:
                 raise DeskError(f"{name} was not ready ({ready.kind} {value}) after {ready.timeout:g}s")
@@ -464,7 +489,15 @@ class Desk:
         env = dict(self.base_env, WAYLAND_DISPLAY=self.wayland)
         subprocess.run(["grim", "-o", "HEADLESS-1", str(path)], env=env, check=True, capture_output=True)
 
+    def _join_log(self, name: str, timeout: float = 1.0) -> None:
+        thread = self._log_threads.get(name)
+        if thread is not None:
+            thread.join(timeout=timeout)
+
     def log_tail(self, name: str, limit: int = 4000) -> str:
+        process = next((p for known, p in self.processes if known == name), None)
+        if process is not None and exit_status(process) is not None:
+            self._join_log(name)
         path = self.logs / f"{name}.log"
         if not path.exists():
             return "(no log)"
@@ -485,9 +518,36 @@ class Desk:
                 _signal_group(process, signal.SIGKILL)
             for _, process in self.processes:
                 process.wait()
+            join_deadline = time.monotonic() + 1.0
+            for thread in self._log_threads.values():
+                thread.join(timeout=max(0.0, join_deadline - time.monotonic()))
+            self._log_threads.clear()
             self.processes.clear()
             if self.xdg != Path():
                 shutil.rmtree(self.xdg, ignore_errors=True)
+
+
+def _drain_log(stream: IO[bytes], log: IO[bytes], limit: int) -> None:
+    """Copy `stream` to `log` up to `limit` bytes, then discard the rest until EOF."""
+    notice = f"\n[forge: log truncated after {limit} bytes]\n".encode()
+    written = 0
+    stop_writing = False
+    with contextlib.suppress(OSError), stream, log:
+        while chunk := stream.read(65536):
+            if stop_writing:
+                continue
+            try:
+                remaining = limit - written
+                if len(chunk) <= remaining:
+                    log.write(chunk)
+                    written += len(chunk)
+                    continue
+                log.write(chunk[:remaining])
+                log.seek(max(0, limit - len(notice)))
+                log.write(notice[:limit])
+            except OSError:
+                pass
+            stop_writing = True
 
 
 def exit_status(process: subprocess.Popen[bytes]) -> int | None:
