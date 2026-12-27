@@ -588,9 +588,7 @@ def test_screenshots_workflow_pins_actions_and_never_runs_on_pull_requests() -> 
     workflow = load_workflow("screenshots.yml")
     assert set(workflow["on"]) == {"workflow_call"}
     assert workflow["permissions"] == {"contents": "read"}
-    (job,) = workflow["jobs"].values()
-    assert job["permissions"] == {"contents": "write"}
-    for step in job["steps"]:
+    for step in (step for job in workflow["jobs"].values() for step in job["steps"]):
         action = step.get("uses")
         if action:
             revision = action.partition("@")[2]
@@ -600,12 +598,32 @@ def test_screenshots_workflow_pins_actions_and_never_runs_on_pull_requests() -> 
         # Inputs reach scripts only through the environment, never by template expansion.
         assert "inputs." not in step.get("run", "")
     # Enforced, not only documented: a caller on pull_request would run PR code on the runner.
-    assert job["if"] == "github.event_name == 'push' || github.event_name == 'workflow_dispatch'"
-    push = next(s for s in job["steps"] if s.get("name") == "Commit changed screenshots to the default branch")
-    assert "default_branch" in push["if"]
-    # Only the images forge reports writing are staged, and the token never reaches a command line.
-    assert "git --literal-pathspecs add --pathspec-from-file=" in push["run"]
-    assert "git add --all" not in push["run"]
-    assert "-c http" not in push["run"]
-    capture = next(s for s in job["steps"] if s.get("name") == "Capture the screenshots")
-    assert "uv run --locked" in capture["run"]
+    capture = workflow["jobs"]["capture"]
+    assert capture["if"] == "github.event_name == 'push' || github.event_name == 'workflow_dispatch'"
+    shoot = next(s for s in capture["steps"] if s.get("name") == "Capture the screenshots")
+    assert "uv run --locked" in shoot["run"]
+
+
+def test_screenshots_write_token_never_shares_a_job_with_project_code() -> None:
+    jobs = load_workflow("screenshots.yml")["jobs"]
+    assert {name: job["permissions"] for name, job in jobs.items()} == {
+        "capture": {"contents": "read"},
+        "commit": {"contents": "write"},
+    }
+    assert "github.token" not in json.dumps(jobs["capture"])
+    (upload,) = [s for s in jobs["capture"]["steps"] if s.get("with", {}).get("name") == "changed-screenshots"]
+    assert upload["with"]["include-hidden-files"] == "true"
+    commit = jobs["commit"]
+    assert commit["runs-on"] == "ubuntu-24.04"
+    assert commit["needs"] == "capture"
+    assert "default_branch" in commit["if"]
+    assert "forge screenshots run" not in json.dumps(commit)
+    names = [step.get("name") for step in commit["steps"]]
+    accept, push = names.index("Accept only the scenario's images"), len(names) - 1
+    assert accept < push
+    assert "forge.screenshots.publish" in commit["steps"][accept]["run"]
+    # Only the accepted images are staged, and the token never reaches a command line.
+    script = commit["steps"][push]["run"]
+    assert "git --literal-pathspecs add --pathspec-from-file=" in script
+    assert "git add --all" not in script
+    assert "-c http" not in script

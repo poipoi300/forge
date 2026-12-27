@@ -124,7 +124,8 @@ that passes on the first run instead of iterating against the gates.
 - `src/forge/screenshots/` and `.github/workflows/screenshots.yml` —
   `forge screenshots run`, which regenerates a project's README images on
   a private headless desk, and the reusable workflow that commits them
-  after each merge.
+  after each merge. Capture runs project code with a read-only token;
+  `publish.py` checks its images in the job that can write.
 - `src/forge/seo/` — `forge seo`, which checks, applies and follows a
   repository's GitHub description, topics and search ranks from its
   `forge.seo.toml`.

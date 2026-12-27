@@ -183,9 +183,10 @@ wrote; `--run-dir DIR` puts the run's logs and captures, kept when a shot
 fails, under `DIR`.
 
 `.github/workflows/screenshots.yml` runs it after each push to the default
-branch on a self-hosted GPU runner, and commits exactly the images forge
-wrote. The caller sets a cancelling `concurrency` group, so the latest
-merge's images win. Its header has the caller. The job refuses every event
+branch on a self-hosted GPU runner. That job builds your project, so its
+token can only read. A second, GitHub-hosted job commits the images, and
+accepts only the ones the scenario names. The caller sets a cancelling `concurrency` group, so the latest
+merge's images win. Its header has the caller. The capture job refuses every event
 but `push` and `workflow_dispatch`, because a pull request's code must never
 run on that machine; on a public repository, also require approval for
 every outside contributor's workflow runs before registering the runner.
