@@ -3,7 +3,7 @@
 import json
 import subprocess
 from collections.abc import Callable
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -207,7 +207,8 @@ def test_second_snapshot_on_a_day_replaces_the_first(fake: FakeGitHub, project: 
     config = load(project)
     history.record(config, now=NOW)
     fake.repo["stargazers_count"] = 8
-    assert [s["stars"] for s in history.record(config, now=NOW).snapshots] == [8]
+    later = NOW + timedelta(seconds=1)
+    assert [s["stars"] for s in history.record(config, now=later).snapshots] == [8]
 
 
 def test_day_missing_from_one_endpoint_keeps_its_earlier_counts(fake: FakeGitHub, project: Path) -> None:
