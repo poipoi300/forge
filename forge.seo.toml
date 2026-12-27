@@ -1,0 +1,21 @@
+schema = 1
+repo = "poipoi300/forge"
+description = "Quality gates for repos built by coding agents: shared pre-commit hooks, reusable GitHub Actions CI, diff coverage and secret scanning, plus an agent evaluation runner."
+topics = [
+    "code-quality",
+    "coding-agents",
+    "pre-commit",
+    "pre-commit-hooks",
+    "github-actions",
+    "reusable-workflows",
+    "quality-gates",
+    "diff-coverage",
+    "agent-evaluation",
+    "python",
+]
+searches = [
+    "coding agents quality gates",
+    "pre-commit hooks coding agents",
+    "reusable github actions pre-commit",
+    "diff coverage pre-commit",
+]
