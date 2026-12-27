@@ -211,7 +211,7 @@ description and topics.
 |---|---|
 | `forge seo check` | Validate the file and compare it with GitHub. Exits 1 when they differ; `--offline` skips GitHub. |
 | `forge seo apply` | Write the description and topics to GitHub. Topics not in the file are removed. Refuses when `repo` is not the checkout's `origin`. `--dry-run` only prints the changes. |
-| `forge seo snapshot` | Record stars, forks, traffic and the rank of each search. |
+| `forge seo snapshot` | Record stars, forks, traffic and the rank of each search among public repositories. |
 | `forge seo report` | Compare the first snapshot with the latest and show when the metadata changed. |
 | `forge seo metric NAME` | Print `views`, `visitors`, `clones`, `stars` or `searches-found` as a dashboard metric, taking the day's snapshot first if there is none. |
 

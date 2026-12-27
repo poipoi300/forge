@@ -1,19 +1,19 @@
 """Snapshots of a repository's reach, kept on this machine because GitHub drops traffic after 14 days.
 
-A repository's directory holds `<date>.traffic.json` and `<date>.snapshot.json` for each UTC date it was read.
-Runs only ever write whole files, so concurrent runs cannot drop each other's history.
+Each run adds its own `<UTC time>-<id>.traffic.json` and `.snapshot.json` to the repository's directory and never
+touches another run's files, so concurrent runs cannot drop each other's history.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import tempfile
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from forge.seo import github
 from forge.seo.config import SeoConfig, SeoError
@@ -50,17 +50,19 @@ def _read(path: Path) -> dict[str, Any]:
 def _write(path: Path, content: Mapping[str, Any]) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as file:
-            json.dump(content, file, indent=1)
-        Path(file.name).replace(path)
+        # Renamed into place, so a reader never sees half a file.
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(content, indent=1), encoding="utf-8")
+        temporary.rename(path)
     except OSError as e:
         raise SeoError(f"cannot write {path}: {e}") from e
 
 
 def load(repo: str) -> History:
     directory = history_dir(repo)
-    history = History(repo, snapshots=[_read(path) for path in sorted(directory.glob("*.snapshot.json"))])
-    # Oldest reading first: a later one completes the day an earlier one saw half of.
+    # File names sort by time, so the last snapshot of a date wins and later traffic completes a half-seen day.
+    by_date = {snapshot["date"]: snapshot for snapshot in map(_read, sorted(directory.glob("*.snapshot.json")))}
+    history = History(repo, snapshots=list(by_date.values()))
     for path in sorted(directory.glob("*.traffic.json")):
         for day, counts in _read(path).items():
             history.days.setdefault(day, {}).update(counts)
@@ -68,21 +70,21 @@ def load(repo: str) -> History:
 
 
 def record(config: SeoConfig, call: github.Api = github.api, now: datetime | None = None) -> History:
-    """Read GitHub and keep today's traffic and snapshot, replacing earlier ones from today."""
-    today = (now or datetime.now(UTC)).date().isoformat()
-    directory = history_dir(config.repo)
+    """Read GitHub and add its traffic and a snapshot to the history."""
+    now = now or datetime.now(UTC)
+    run = history_dir(config.repo) / f"{now:%Y-%m-%dT%H%M%S.%f}-{uuid4().hex[:8]}"
     current = github.live(config.repo, call)
     # Written before the searches, whose failure must not cost traffic that GitHub is about to drop.
-    _write(directory / f"{today}.traffic.json", github.traffic(config.repo, call))
+    _write(run.with_name(f"{run.name}.traffic.json"), github.traffic(config.repo, call))
     snapshot = {
-        "date": today,
+        "date": now.date().isoformat(),
         "description": current.description,
         "topics": list(current.topics),
         "stars": current.stars,
         "forks": current.forks,
         "searches": {search: asdict(github.placement(config.repo, search, call)) for search in config.searches},
     }
-    _write(directory / f"{today}.snapshot.json", snapshot)
+    _write(run.with_name(f"{run.name}.snapshot.json"), snapshot)
     return load(config.repo)
 
 

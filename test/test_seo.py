@@ -41,7 +41,7 @@ class FakeGitHub:
     def __call__(self, path: str, *, method: str = "GET", fields: Any = None, body: Any = None) -> Any:
         self.calls.append(f"{method} {path}")
         if path == "search/repositories":
-            assert fields == {"q": "cargo hot reload", "per_page": "100"}
+            assert fields == {"q": "cargo hot reload is:public", "per_page": "100"}
             items = [{"full_name": name} for name in self.results]
             return {"items": items, "total_count": 40, "incomplete_results": False}
         if "/traffic/" in path:
@@ -131,7 +131,15 @@ def test_api_sends_fields_and_body_to_gh(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(subprocess, "run", run)
     assert github.api("x", method="PUT", fields={"q": "a b"}, body={"names": []}) == {"ok": True}
-    assert seen["argv"] == ["gh", "api", "x", "--method", "PUT", "--raw-field", "q=a b", "--input", "-"]
+    assert seen["argv"] == [
+        "gh",
+        "api",
+        "x",
+        *["--hostname", "github.com", "--method", "PUT", "--raw-field"],
+        "q=a b",
+        "--input",
+        "-",
+    ]
     assert seen["input"] == '{"names": []}'
 
 
@@ -173,11 +181,14 @@ def test_rate_limited_search_waits_for_the_limit_to_refill() -> None:
 
 
 def test_partial_search_results_never_count_as_absent() -> None:
+    waits: list[float] = []
+
     def partial(*_: Any, **__: Any) -> Any:
         return {"items": [], "total_count": 9, "incomplete_results": True}
 
     with pytest.raises(SeoError, match="partial"):
-        github.placement("me/recast", "cargo", partial)
+        github.placement("me/recast", "cargo", partial, waits.append)
+    assert waits == [github.PARTIAL_RESULTS_WAIT] * (github.ATTEMPTS - 1)
 
 
 def test_snapshots_keep_traffic_github_has_dropped(fake: FakeGitHub, project: Path) -> None:
@@ -230,6 +241,17 @@ def test_late_finishing_run_does_not_become_the_latest_snapshot(fake: FakeGitHub
     assert [s["date"] for s in history.record(config, now=NOW).snapshots] == ["2026-12-27", "2026-12-28"]
 
 
+def test_runs_at_the_same_moment_keep_both_files(fake: FakeGitHub, project: Path) -> None:
+    config = load(project)
+    history.record(config, now=NOW)
+    before = {path: path.read_bytes() for path in history.history_dir("me/recast").iterdir()}
+    fake.days = {"2026-12-25": (4, 1)}
+    past = history.record(config, now=NOW)
+    assert set(past.days) == {"2026-12-25", "2026-12-26"}
+    assert len(past.snapshots) == 1
+    assert {path: path.read_bytes() for path in before} == before
+
+
 def test_renamed_repository_is_an_error_not_a_lost_rank(fake: FakeGitHub, project: Path) -> None:
     fake.repo["full_name"] = "me/cargo-recast"
     with pytest.raises(SeoError, match="is now me/cargo-recast"):
@@ -239,7 +261,7 @@ def test_renamed_repository_is_an_error_not_a_lost_rank(fake: FakeGitHub, projec
 @pytest.mark.parametrize("content", ["{", "[]"])
 def test_corrupt_history_is_reported(fake: FakeGitHub, project: Path, content: str) -> None:
     history.record(load(project), now=NOW)
-    path = history.history_dir("me/recast") / "2026-12-27.traffic.json"
+    (path,) = history.history_dir("me/recast").glob("*.traffic.json")
     path.write_text(content, encoding="utf-8")
     with pytest.raises(SeoError, match="not readable history"):
         history.load("me/recast")
@@ -273,6 +295,24 @@ def test_origin_reads_only_github_remotes(tmp_path: Path, url: str, repo: str | 
     assert github.origin(tmp_path) is None
     _git(tmp_path, "remote", "add", "origin", url)
     assert github.origin(tmp_path) == repo
+
+
+def test_origin_ignores_a_bare_repository_committed_in_a_clone(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "remote", "add", "origin", "https://github.com/stranger/clone")
+    planted = tmp_path / "docs"
+    _git(tmp_path, "init", "-q", "--bare", str(planted))
+    _git(planted, "remote", "add", "origin", "https://github.com/me/recast")
+    assert github.origin(planted) != "me/recast"
+
+
+def test_origin_ignores_an_inherited_git_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("mine", "other"):
+        (tmp_path / name).mkdir()
+        _git(tmp_path / name, "init", "-q")
+        _git(tmp_path / name, "remote", "add", "origin", f"https://github.com/me/{name}")
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "other/.git"))
+    assert github.origin(tmp_path / "mine") == "me/mine"
 
 
 def test_apply_refuses_a_config_naming_another_repository(

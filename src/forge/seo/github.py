@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -17,6 +18,7 @@ from forge.seo.config import RateLimited, SeoConfig, SeoError
 SEARCH_DEPTH = 100
 # The search limit refills every minute.
 RATE_LIMIT_WAIT = 61.0
+PARTIAL_RESULTS_WAIT = 5.0
 ATTEMPTS = 3
 
 _GITHUB_REMOTE = re.compile(r"(?:https://(?:[^@/]+@)?|ssh://git@|git@)github\.com[:/]([^/]+/[^/]+?)(?:\.git)?/?")
@@ -42,7 +44,8 @@ class Placement:
 
 
 def api(path: str, *, method: str = "GET", fields: Mapping[str, str] | None = None, body: object = None) -> Any:
-    argv = ["gh", "api", path, "--method", method]
+    # Without the hostname, GH_HOST could send a github.com repository's update to another server.
+    argv = ["gh", "api", path, "--hostname", "github.com", "--method", method]
     for key, value in (fields or {}).items():
         argv += ["--raw-field", f"{key}={value}"]
     if body is not None:
@@ -72,7 +75,7 @@ def live(repo: str, call: Api = api) -> Live:
     raw = call(f"repos/{repo}")
     # GitHub redirects a renamed repository here, but searches list only its new name.
     if raw["full_name"].lower() != repo.lower():
-        raise SeoError(f"{repo} is now {raw['full_name']}; update repo in the config")
+        raise SeoError(f"{repo} is now {raw['full_name']}; update repo in the config and rename its history directory")
     return Live(
         description=raw["description"] or "",
         topics=tuple(sorted(raw["topics"])),
@@ -84,9 +87,12 @@ def live(repo: str, call: Api = api) -> Live:
 
 def origin(directory: Path) -> str | None:
     """The owner/name of the checkout's `origin` remote, or None when it is not a GitHub repository."""
+    # A clone can commit a bare repository whose config names any origin, and an inherited GIT_DIR overrides -C.
+    environ = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     try:
         result = subprocess.run(
-            ["git", "-C", str(directory), "remote", "get-url", "origin"],
+            ["git", "-c", "safe.bareRepository=explicit", "-C", str(directory), "remote", "get-url", "origin"],
+            env=environ,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -113,7 +119,8 @@ def traffic(repo: str, call: Api = api) -> dict[str, dict[str, int]]:
 
 
 def placement(repo: str, search: str, call: Api = api, sleep: Callable[[float], None] = time.sleep) -> Placement:
-    fields = {"q": search, "per_page": str(SEARCH_DEPTH)}
+    # The signed-in account also sees its private repositories, which would shift every rank.
+    fields = {"q": f"{search} is:public", "per_page": str(SEARCH_DEPTH)}
     for attempt in range(ATTEMPTS):
         try:
             raw = call("search/repositories", fields=fields)
@@ -124,6 +131,8 @@ def placement(repo: str, search: str, call: Api = api, sleep: Callable[[float], 
             continue
         # A search that timed out on GitHub's side proves nothing about rank or absence.
         if raw["incomplete_results"]:
+            if attempt < ATTEMPTS - 1:
+                sleep(PARTIAL_RESULTS_WAIT)
             continue
         names = [item["full_name"].lower() for item in raw["items"]]
         return Placement(names.index(repo.lower()) + 1 if repo.lower() in names else None, raw["total_count"])
