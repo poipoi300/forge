@@ -125,6 +125,9 @@ that passes on the first run instead of iterating against the gates.
   `forge screenshots run`, which regenerates a project's README images on
   a private headless desk, and the reusable workflow that commits them
   after each merge.
+- `src/forge/seo/` — `forge seo`, which checks, applies and follows a
+  repository's GitHub description, topics and search ranks from its
+  `forge.seo.toml`.
 - `test/` — pytest suite. Tests pin behavior, including the registry↔config
   mirror.
 

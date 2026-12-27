@@ -190,6 +190,51 @@ but `push` and `workflow_dispatch`, because a pull request's code must never
 run on that machine; on a public repository, also require approval for
 every outside contributor's workflow runs before registering the runner.
 
+### Search metadata
+
+GitHub's default repository search reads a repo's name, description and
+topics, not its README. `forge seo` keeps those fields in one file per
+project, `forge.seo.toml`, and records whether people can find the repo:
+
+```toml
+schema = 1
+repo = "owner/name"
+description = "What it is, in the words people search for."  # up to 350 characters
+topics = ["comic-reader", "image-viewer"]                    # up to 20
+searches = ["comic reader linux"]                            # up to 10, tracked over time
+```
+
+A search is rejected when one of its words is missing from the name,
+description and topics.
+
+| Command | What it does |
+|---|---|
+| `forge seo check` | Validate the file and compare it with GitHub. Exits 1 when they differ; `--offline` skips GitHub. |
+| `forge seo apply` | Write the description and topics to GitHub. Topics not in the file are removed. Refuses when `repo` is not the checkout's `origin`. `--dry-run` only prints the changes. |
+| `forge seo snapshot` | Record stars, forks, traffic and the rank of each search. |
+| `forge seo report` | Compare the first snapshot with the latest and show when the metadata changed. |
+| `forge seo metric NAME` | Print `views`, `visitors`, `clones`, `stars` or `searches-found` as a dashboard metric, taking the day's snapshot first if there is none. |
+
+All but `metric` take several projects: `uv run forge seo report ../app ../library`.
+The commands use the [GitHub CLI](https://cli.github.com/)'s account, which
+needs push access to read traffic. `visitors` adds up each day's unique
+visitors, so someone who returns on another day counts again.
+
+Snapshots are kept in `$XDG_STATE_HOME/forge/seo` (default
+`~/.local/state/forge/seo`), one directory per repository. GitHub deletes traffic
+after 14 days, so a gap longer than that between snapshots loses days. To
+follow a project on the forge dashboard, which reads metrics on a schedule
+and charts them, add this to its `forge.project.toml`, with the forge commit
+the project pins:
+
+```toml
+[[metrics]]
+id = "searches-found"
+label = "Searches that find this repo"
+interval_s = 43200
+source = { kind = "command", timeout_s = 300, argv = ["uvx", "--from", "git+https://github.com/poipoi300/forge@<sha>", "forge", "seo", "metric", "searches-found"] }
+```
+
 ## Setup
 
 ```sh

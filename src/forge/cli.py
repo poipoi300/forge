@@ -8,6 +8,7 @@ uv run forge run --prompt "build me a pomodoro timer" --name pomodoro
 uv run forge run habit-tracker --harness pi --repeat 2 --through-step 1
 uv run forge compare plan.json runs/*/*/meta/run.json
 uv run forge screenshots run --only hero
+uv run forge seo report ../app ../library
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from forge.pstack import stage_plugin
 from forge.requirements import load_project_requirements
 from forge.runner import AgentEnvironment, RunResult, freeze_executable, run_project, verify_seed
 from forge.sandbox import require_private, verify_sandbox
+from forge.seo import command as seo
 from forge.splits import Split, Splits, Task, check_assignments, development_task, load_splits, related_test_groups
 
 if TYPE_CHECKING:
@@ -397,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     confirm.add_argument("--agent-env", action="append", default=[], metavar="NAME", help="pass one host variable")
     confirm.set_defaults(through_step=None)
 
+    seo.register(sub)
     screenshots = sub.add_parser("screenshots", help="regenerate README screenshots in a private headless desktop")
     screenshot_commands = screenshots.add_subparsers(dest="screenshots_command", required=True)
     shoot = screenshot_commands.add_parser("run", help="capture every shot and rewrite the images that changed")
@@ -417,6 +420,9 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    if args.command == "seo":
+        code: int = seo.run(args)
+        return code
     if args.command == "screenshots":
         return _screenshots(args, screenshots)
     if args.command == "compare":
